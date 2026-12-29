@@ -1,0 +1,8 @@
+[package]
+name = "ulp-worker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+rfd = { version = "0.15", default-features = false }
