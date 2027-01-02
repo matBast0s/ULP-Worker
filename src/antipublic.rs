@@ -2,14 +2,13 @@
 //! показывает долю уникальных (приват) vs совпадений (паблик) в реальном времени
 //! и сохраняет `private.txt` (и опционально `public.txt`).
 
+use crate::formats::{sanitize_and_filter_stream_line, AdaptiveHashSet, FilterRules};
 use crate::splitter::{exe_dir, local_timestamp_str};
-use std::collections::HashSet;
 use std::fs::{self, File};
-use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -25,63 +24,13 @@ pub struct AntiPublicConfig {
     pub save_public: bool,
     /// Дописывать найденный приват обратно в главную базу AntiPublic (`base_paths[0]`).
     pub append_to_base: bool,
-    /// Глобально удалять пробелы и табы из строк.
-    pub strip_spaces: bool,
     pub sort_by_length: bool,
     pub remove_space_logins: bool,
     pub normalize_phones: bool,
-    pub exclude_http: bool,
-    pub exclude_android: bool,
-    pub excluded_line_patterns: Vec<String>,
+    pub filter_rules: FilterRules,
 }
 
-#[derive(Default)]
-struct IdentityHasher(u64);
-impl Hasher for IdentityHasher {
-    #[inline]
-    fn write(&mut self, _bytes: &[u8]) {}
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i;
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-#[derive(Default, Clone, Copy)]
-struct IdentityBuildHasher;
-impl BuildHasher for IdentityBuildHasher {
-    type Hasher = IdentityHasher;
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        IdentityHasher(0)
-    }
-}
-
-const SHARD_COUNT: usize = 256;
-struct ShardedHashSet {
-    shards: Vec<HashSet<u64, IdentityBuildHasher>>,
-}
-impl ShardedHashSet {
-    fn new() -> Self {
-        let mut shards = Vec::with_capacity(SHARD_COUNT);
-        for _ in 0..SHARD_COUNT {
-            shards.push(HashSet::with_hasher(IdentityBuildHasher));
-        }
-        Self { shards }
-    }
-    #[inline]
-    fn insert(&mut self, hash: u64) -> bool {
-        let idx = (hash >> 56) as usize;
-        self.shards[idx].insert(hash)
-    }
-    #[inline]
-    fn contains(&self, hash: u64) -> bool {
-        let idx = (hash >> 56) as usize;
-        self.shards[idx].contains(&hash)
-    }
-}
+type ShardedHashSet = AdaptiveHashSet;
 
 #[inline]
 fn fast_hash64(bytes: &[u8]) -> u64 {
@@ -302,99 +251,165 @@ pub(crate) fn run_antipublic_job<F: Fn() + Send + Sync>(
     progress.total_bytes.store(total_bytes.max(1), Ordering::Relaxed);
     on_update();
 
-    // Фаза 1: Индексация базы AntiPublic
+    // Фаза 1: Многопоточная индексация базы AntiPublic (воркеры фильтруют и хешируют чанки по 2 МБ параллельно)
     progress.phase.store(1, Ordering::Relaxed);
     let mut index = ShardedHashSet::new();
-    let mut raw_line = Vec::with_capacity(1024);
-    let mut last_notify = Instant::now();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6);
 
-    'base_files: for path in &base_files {
-        if !progress.wait_if_paused() {
-            break;
-        }
-        let Ok(f) = File::open(path) else {
-            continue;
+    {
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(workers * 2);
+        let chunk_rx = Arc::new(Mutex::new(chunk_rx));
+        let (hash_tx, hash_rx) = mpsc::sync_channel::<(Vec<u64>, u64)>(workers * 2);
+        let read_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        std::thread::scope(|s| {
+            // Reader thread
+            let read_err_r = Arc::clone(&read_err);
+            let prog_r = Arc::clone(progress);
+            let base_files_ref = &base_files;
+            s.spawn(move || {
+                lower_current_thread_priority();
+                let mut read_buf = vec![0u8; 2 * 1024 * 1024];
+                let mut leftover: Vec<u8> = Vec::with_capacity(8192);
+                'base_files: for path in base_files_ref {
+                    if !prog_r.wait_if_paused() {
+                        break;
+                    }
+                    let Ok(mut f) = File::open(path) else {
+                        continue;
+                    };
+                    leftover.clear();
+                    loop {
+                        if !prog_r.wait_if_paused() {
+                            break 'base_files;
+                        }
+                        let n = match f.read(&mut read_buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) => {
+                                if let Ok(mut g) = read_err_r.lock() {
+                                    *g = Some(format!("Ошибка чтения базы AntiPublic: {e}"));
+                                }
+                                break 'base_files;
+                            }
+                        };
+                        let chunk = &read_buf[..n];
+                        let mut batch = Vec::with_capacity(leftover.len() + n);
+                        batch.extend_from_slice(&leftover);
+                        leftover.clear();
+                        if let Some(last_nl) = chunk.iter().rposition(|&b| b == b'\n') {
+                            batch.extend_from_slice(&chunk[..=last_nl]);
+                            if last_nl + 1 < n {
+                                leftover.extend_from_slice(&chunk[last_nl + 1..]);
+                            }
+                        } else {
+                            leftover.extend_from_slice(&batch);
+                            leftover.extend_from_slice(chunk);
+                            continue;
+                        }
+                        if !batch.is_empty() && chunk_tx.send(batch).is_err() {
+                            break 'base_files;
+                        }
+                    }
+                    if !leftover.is_empty() && !prog_r.cancelled.load(Ordering::Relaxed) {
+                        let tail = std::mem::take(&mut leftover);
+                        if chunk_tx.send(tail).is_err() {
+                            break 'base_files;
+                        }
+                    }
+                }
+                drop(chunk_tx);
+            });
+
+            // Worker threads: filter + hash in parallel
+            for _ in 0..workers {
+                let rx = Arc::clone(&chunk_rx);
+                let tx = hash_tx.clone();
+                let rules = config.filter_rules.clone();
+                let rm_sp = config.remove_space_logins;
+                let norm_ph = config.normalize_phones;
+                let prog_w = Arc::clone(progress);
+                s.spawn(move || {
+                    lower_current_thread_priority();
+                    let mut clean_buf = Vec::with_capacity(1024);
+                    let mut norm_buf = Vec::with_capacity(1024);
+                    loop {
+                        if !prog_w.wait_if_paused() {
+                            break;
+                        }
+                        let batch = {
+                            let Ok(g) = rx.lock() else { break };
+                            match g.recv() {
+                                Ok(b) => b,
+                                Err(_) => break,
+                            }
+                        };
+                        let bytes_len = batch.len() as u64;
+                        let mut hashes = Vec::with_capacity(batch.len() / 48 + 64);
+                        for raw in batch.split(|&b| b == b'\n') {
+                            if raw.is_empty() {
+                                continue;
+                            }
+                            if let Some(slice) = sanitize_and_filter_stream_line(
+                                raw,
+                                &rules,
+                                rm_sp,
+                                norm_ph,
+                                &mut clean_buf,
+                                &mut norm_buf,
+                            ) {
+                                hashes.push(fast_hash64(slice));
+                            }
+                        }
+                        if tx.send((hashes, bytes_len)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(hash_tx);
+
+            // Aggregator on current thread: pure hash-table inserts
+            let mut last_notify = Instant::now();
+            let mut local_bytes = 0u64;
+            let mut local_lines = 0u64;
+            for (hashes, bytes_len) in hash_rx {
+                local_bytes += bytes_len;
+                local_lines += hashes.len() as u64;
+                for h in hashes {
+                    index.insert(h);
+                }
+                if last_notify.elapsed().as_millis() >= 60 {
+                    last_notify = Instant::now();
+                    progress
+                        .processed_bytes
+                        .fetch_add(local_bytes, Ordering::Relaxed);
+                    progress
+                        .indexed_lines
+                        .fetch_add(local_lines, Ordering::Relaxed);
+                    local_bytes = 0;
+                    local_lines = 0;
+                    on_update();
+                }
+            }
+            progress
+                .processed_bytes
+                .fetch_add(local_bytes, Ordering::Relaxed);
+            progress
+                .indexed_lines
+                .fetch_add(local_lines, Ordering::Relaxed);
+            on_update();
+        });
+
+        if let Ok(mut g) = read_err.lock() {
+            if let Some(e) = g.take() {
+                std::thread::spawn(move || drop(index));
+                return Err(e);
+            }
         };
-        let mut reader = BufReader::with_capacity(2 * 1024 * 1024, f);
-        let mut first_line = true;
-        let mut local_lines = 0u64;
-        let mut local_bytes = 0u64;
-
-        loop {
-            if (local_lines & 4095) == 0 && !progress.wait_if_paused() {
-                break 'base_files;
-            }
-            raw_line.clear();
-            let n = match reader.read_until(b'\n', &mut raw_line) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => return Err(format!("Ошибка чтения базы AntiPublic: {e}")),
-            };
-            local_bytes += n as u64;
-
-            let mut slice = &raw_line[..];
-            if first_line {
-                first_line = false;
-                if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    slice = &slice[3..];
-                }
-            }
-            while let Some(&last) = slice.last() {
-                if last == b'\n' || last == b'\r' {
-                    slice = &slice[..slice.len() - 1];
-                } else {
-                    break;
-                }
-            }
-            slice = crate::formats::strip_country_prefix_bytes(slice);
-            if slice.is_empty()
-                || crate::formats::is_raw_ad_or_garbage(slice)
-                || (config.exclude_http && crate::formats::is_http_line_bytes(slice))
-                || (config.exclude_android && crate::formats::is_android_line_bytes(slice))
-                || (!config.excluded_line_patterns.is_empty()
-                    && crate::formats::matches_custom_line_patterns(
-                        slice,
-                        &config.excluded_line_patterns,
-                    ))
-            {
-                continue;
-            }
-            let mut norm_buf: Vec<u8> = Vec::new();
-            let Some(mut slice) = crate::formats::apply_global_line_opts(
-                slice,
-                config.remove_space_logins,
-                config.normalize_phones,
-                &mut norm_buf,
-            ) else {
-                continue;
-            };
-            let stripped_owned;
-            if config.strip_spaces && (slice.contains(&b' ') || slice.contains(&b'\t')) {
-                stripped_owned = slice
-                    .iter()
-                    .copied()
-                    .filter(|&b| b != b' ' && b != b'\t')
-                    .collect::<Vec<u8>>();
-                slice = &stripped_owned;
-            }
-            if slice.is_empty() {
-                continue;
-            }
-            local_lines += 1;
-            index.insert(fast_hash64(slice));
-
-            if last_notify.elapsed().as_millis() >= 60 {
-                last_notify = Instant::now();
-                progress.processed_bytes.fetch_add(local_bytes, Ordering::Relaxed);
-                progress.indexed_lines.fetch_add(local_lines, Ordering::Relaxed);
-                local_bytes = 0;
-                local_lines = 0;
-                on_update();
-            }
-        }
-        progress.processed_bytes.fetch_add(local_bytes, Ordering::Relaxed);
-        progress.indexed_lines.fetch_add(local_lines, Ordering::Relaxed);
-        on_update();
     }
 
     if progress.cancelled.load(Ordering::Relaxed) {
@@ -402,7 +417,7 @@ pub(crate) fn run_antipublic_job<F: Fn() + Send + Sync>(
         return Ok(());
     }
 
-    // Фаза 2: Проверка новой базы
+    // Фаза 2: Многопоточная проверка новой базы + асинхронная запись на диск
     progress.phase.store(2, Ordering::Relaxed);
     on_update();
 
@@ -416,15 +431,12 @@ pub(crate) fn run_antipublic_job<F: Fn() + Send + Sync>(
 
     let priv_path = out_dir.join("private.txt");
     let pub_path = out_dir.join("public.txt");
-    let mut priv_writer: Option<BufWriter<File>> = None;
-    let mut pub_writer: Option<BufWriter<File>> = None;
-    let mut base_appender: Option<BufWriter<File>> = None;
-    let mut base_needs_leading_nl = false;
     let append_target = base_files.first().cloned();
+    let mut base_needs_leading_nl = false;
     if config.append_to_base {
         if let Some(ref primary) = append_target {
             if let Ok(mut check_f) = File::open(primary) {
-                use std::io::{Read, Seek, SeekFrom};
+                use std::io::{Seek, SeekFrom};
                 if let Ok(len) = check_f.seek(SeekFrom::End(0)) {
                     if len > 0 && check_f.seek(SeekFrom::End(-1)).is_ok() {
                         let mut last_b = [0u8; 1];
@@ -437,187 +449,378 @@ pub(crate) fn run_antipublic_job<F: Fn() + Send + Sync>(
         }
     }
 
-    'check_files: for path in &check_files {
-        if !progress.wait_if_paused() {
-            break;
-        }
-        let Ok(f) = File::open(path) else {
-            continue;
+    enum ApWriteMsg {
+        Private(Vec<u8>),
+        Public(Vec<u8>),
+    }
+    struct ParsedCheckBatch {
+        data: Vec<u8>,
+        entries: Vec<(u32, u32, u64)>,
+        raw_bytes: u64,
+    }
+
+    let (write_tx, write_rx) = mpsc::sync_channel::<ApWriteMsg>(16);
+    let write_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let write_err_c = Arc::clone(&write_err);
+    let priv_path_w = priv_path.clone();
+    let pub_path_w = pub_path.clone();
+    let append_to_base = config.append_to_base;
+    let save_public = config.save_public;
+    let progress_w = Arc::clone(progress);
+
+    let writer_handle = std::thread::spawn(move || {
+        lower_current_thread_priority();
+        let mut priv_writer: Option<BufWriter<File>> = None;
+        let mut pub_writer: Option<BufWriter<File>> = None;
+        let mut base_appender: Option<BufWriter<File>> = None;
+        let mut needs_nl = base_needs_leading_nl;
+
+        let set_err = |msg: String| {
+            if let Ok(mut g) = write_err_c.lock() {
+                if g.is_none() {
+                    *g = Some(msg);
+                }
+            }
         };
-        let mut reader = BufReader::with_capacity(2 * 1024 * 1024, f);
-        let mut first_line = true;
-        let mut local_checked = 0u64;
-        let mut local_priv = 0u64;
-        let mut local_pub = 0u64;
-        let mut local_bytes = 0u64;
 
-        loop {
-            if (local_checked & 4095) == 0 && !progress.wait_if_paused() {
-                break 'check_files;
-            }
-            raw_line.clear();
-            let n = match reader.read_until(b'\n', &mut raw_line) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => return Err(format!("Ошибка чтения проверяемой базы: {e}")),
-            };
-            local_bytes += n as u64;
-
-            let mut slice = &raw_line[..];
-            if first_line {
-                first_line = false;
-                if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    slice = &slice[3..];
-                }
-            }
-            while let Some(&last) = slice.last() {
-                if last == b'\n' || last == b'\r' {
-                    slice = &slice[..slice.len() - 1];
-                } else {
-                    break;
-                }
-            }
-            slice = crate::formats::strip_country_prefix_bytes(slice);
-            if slice.is_empty()
-                || crate::formats::is_raw_ad_or_garbage(slice)
-                || (config.exclude_http && crate::formats::is_http_line_bytes(slice))
-                || (config.exclude_android && crate::formats::is_android_line_bytes(slice))
-                || (!config.excluded_line_patterns.is_empty()
-                    && crate::formats::matches_custom_line_patterns(
-                        slice,
-                        &config.excluded_line_patterns,
-                    ))
-            {
-                continue;
-            }
-            let mut norm_buf: Vec<u8> = Vec::new();
-            let Some(mut slice) = crate::formats::apply_global_line_opts(
-                slice,
-                config.remove_space_logins,
-                config.normalize_phones,
-                &mut norm_buf,
-            ) else {
-                continue;
-            };
-            let stripped_owned;
-            if config.strip_spaces && (slice.contains(&b' ') || slice.contains(&b'\t')) {
-                stripped_owned = slice
-                    .iter()
-                    .copied()
-                    .filter(|&b| b != b' ' && b != b'\t')
-                    .collect::<Vec<u8>>();
-                slice = &stripped_owned;
-            }
-            if slice.is_empty() {
-                continue;
-            }
-            local_checked += 1;
-
-            let h = fast_hash64(slice);
-            let is_private = if config.dedup_private {
-                index.insert(h)
-            } else {
-                !index.contains(h)
-            };
-
-            if is_private {
-                local_priv += 1;
-                if priv_writer.is_none() {
-                    let f = File::create(&priv_path)
-                        .map_err(|e| format!("Не удалось создать private.txt: {e}"))?;
-                    priv_writer = Some(BufWriter::with_capacity(2 * 1024 * 1024, f));
-                    if let Ok(mut g) = progress.private_file.lock() {
-                        *g = Some(priv_path.clone());
-                    }
-                }
-                if let Some(ref mut w) = priv_writer {
-                    w.write_all(slice)
-                        .map_err(|e| format!("Ошибка записи private.txt: {e}"))?;
-                    w.write_all(b"\n")
-                        .map_err(|e| format!("Ошибка записи private.txt: {e}"))?;
-                }
-                if config.append_to_base {
-                    if base_appender.is_none() {
-                        if let Some(ref primary) = append_target {
-                            let af = fs::OpenOptions::new()
-                                .append(true)
-                                .open(primary)
-                                .map_err(|e| {
-                                    format!(
-                                        "Не удалось дописать в главную базу {}: {e}",
-                                        primary.display()
-                                    )
-                                })?;
-                            let mut bw = BufWriter::with_capacity(1024 * 1024, af);
-                            if base_needs_leading_nl {
-                                bw.write_all(b"\n")
-                                    .map_err(|e| format!("Ошибка дописывания в базу: {e}"))?;
-                                base_needs_leading_nl = false;
+        for msg in write_rx {
+            match msg {
+                ApWriteMsg::Private(buf) => {
+                    if priv_writer.is_none() {
+                        match File::create(&priv_path_w) {
+                            Ok(f) => {
+                                priv_writer = Some(BufWriter::with_capacity(4 * 1024 * 1024, f));
+                                if let Ok(mut g) = progress_w.private_file.lock() {
+                                    *g = Some(priv_path_w.clone());
+                                }
                             }
-                            base_appender = Some(bw);
+                            Err(e) => {
+                                set_err(format!("Не удалось создать private.txt: {e}"));
+                                break;
+                            }
                         }
                     }
-                    if let Some(ref mut bw) = base_appender {
-                        bw.write_all(slice)
-                            .map_err(|e| format!("Ошибка дописывания в базу: {e}"))?;
-                        bw.write_all(b"\n")
-                            .map_err(|e| format!("Ошибка дописывания в базу: {e}"))?;
+                    if let Some(ref mut w) = priv_writer {
+                        if let Err(e) = w.write_all(&buf) {
+                            set_err(format!("Ошибка записи private.txt: {e}"));
+                            break;
+                        }
+                    }
+                    if append_to_base {
+                        if base_appender.is_none() {
+                            if let Some(ref primary) = append_target {
+                                match fs::OpenOptions::new().append(true).open(primary) {
+                                    Ok(af) => {
+                                        let mut bw = BufWriter::with_capacity(4 * 1024 * 1024, af);
+                                        if needs_nl {
+                                            if let Err(e) = bw.write_all(b"\n") {
+                                                set_err(format!("Ошибка дописывания в базу: {e}"));
+                                                break;
+                                            }
+                                            needs_nl = false;
+                                        }
+                                        base_appender = Some(bw);
+                                    }
+                                    Err(e) => {
+                                        set_err(format!(
+                                            "Не удалось дописать в главную базу {}: {e}",
+                                            primary.display()
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref mut bw) = base_appender {
+                            if let Err(e) = bw.write_all(&buf) {
+                                set_err(format!("Ошибка дописывания в базу: {e}"));
+                                break;
+                            }
+                        }
                     }
                 }
-            } else {
-                local_pub += 1;
-                if config.save_public {
+                ApWriteMsg::Public(buf) => {
+                    if !save_public {
+                        continue;
+                    }
                     if pub_writer.is_none() {
-                        let f = File::create(&pub_path)
-                            .map_err(|e| format!("Не удалось создать public.txt: {e}"))?;
-                        pub_writer = Some(BufWriter::with_capacity(1024 * 1024, f));
+                        match File::create(&pub_path_w) {
+                            Ok(f) => {
+                                pub_writer = Some(BufWriter::with_capacity(2 * 1024 * 1024, f));
+                            }
+                            Err(e) => {
+                                set_err(format!("Не удалось создать public.txt: {e}"));
+                                break;
+                            }
+                        }
                     }
                     if let Some(ref mut w) = pub_writer {
-                        w.write_all(slice)
-                            .map_err(|e| format!("Ошибка записи public.txt: {e}"))?;
-                        w.write_all(b"\n")
-                            .map_err(|e| format!("Ошибка записи public.txt: {e}"))?;
+                        if let Err(e) = w.write_all(&buf) {
+                            set_err(format!("Ошибка записи public.txt: {e}"));
+                            break;
+                        }
                     }
                 }
             }
-
-            if last_notify.elapsed().as_millis() >= 60 {
-                last_notify = Instant::now();
-                progress.processed_bytes.fetch_add(local_bytes, Ordering::Relaxed);
-                progress.checked_lines.fetch_add(local_checked, Ordering::Relaxed);
-                progress.private_lines.fetch_add(local_priv, Ordering::Relaxed);
-                progress.public_lines.fetch_add(local_pub, Ordering::Relaxed);
-                local_bytes = 0;
-                local_checked = 0;
-                local_priv = 0;
-                local_pub = 0;
-                on_update();
-            }
         }
-        progress.processed_bytes.fetch_add(local_bytes, Ordering::Relaxed);
-        progress.checked_lines.fetch_add(local_checked, Ordering::Relaxed);
-        progress.private_lines.fetch_add(local_priv, Ordering::Relaxed);
-        progress.public_lines.fetch_add(local_pub, Ordering::Relaxed);
-        on_update();
+
+        if let Some(mut w) = priv_writer {
+            let _ = w.flush();
+        }
+        if let Some(mut w) = pub_writer {
+            let _ = w.flush();
+        }
+        if let Some(mut bw) = base_appender {
+            let _ = bw.flush();
+        }
+    });
+
+    let read_err2: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut priv_buf: Vec<u8> = Vec::with_capacity(2 * 1024 * 1024);
+    let mut pub_buf: Vec<u8> = Vec::with_capacity(if save_public { 1024 * 1024 } else { 0 });
+    let mut writer_broken = false;
+
+    {
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(workers * 2);
+        let chunk_rx = Arc::new(Mutex::new(chunk_rx));
+        let (parsed_tx, parsed_rx) = mpsc::sync_channel::<ParsedCheckBatch>(workers * 2);
+
+        std::thread::scope(|s| {
+            let read_err_r = Arc::clone(&read_err2);
+            let prog_r = Arc::clone(progress);
+            let check_files_ref = &check_files;
+            s.spawn(move || {
+                lower_current_thread_priority();
+                let mut read_buf = vec![0u8; 2 * 1024 * 1024];
+                let mut leftover: Vec<u8> = Vec::with_capacity(8192);
+                'check_files: for path in check_files_ref {
+                    if !prog_r.wait_if_paused() {
+                        break;
+                    }
+                    let Ok(mut f) = File::open(path) else {
+                        continue;
+                    };
+                    leftover.clear();
+                    loop {
+                        if !prog_r.wait_if_paused() {
+                            break 'check_files;
+                        }
+                        let n = match f.read(&mut read_buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) => {
+                                if let Ok(mut g) = read_err_r.lock() {
+                                    *g = Some(format!("Ошибка чтения проверяемой базы: {e}"));
+                                }
+                                break 'check_files;
+                            }
+                        };
+                        let chunk = &read_buf[..n];
+                        let mut batch = Vec::with_capacity(leftover.len() + n);
+                        batch.extend_from_slice(&leftover);
+                        leftover.clear();
+                        if let Some(last_nl) = chunk.iter().rposition(|&b| b == b'\n') {
+                            batch.extend_from_slice(&chunk[..=last_nl]);
+                            if last_nl + 1 < n {
+                                leftover.extend_from_slice(&chunk[last_nl + 1..]);
+                            }
+                        } else {
+                            leftover.extend_from_slice(&batch);
+                            leftover.extend_from_slice(chunk);
+                            continue;
+                        }
+                        if !batch.is_empty() && chunk_tx.send(batch).is_err() {
+                            break 'check_files;
+                        }
+                    }
+                    if !leftover.is_empty() && !prog_r.cancelled.load(Ordering::Relaxed) {
+                        let tail = std::mem::take(&mut leftover);
+                        if chunk_tx.send(tail).is_err() {
+                            break 'check_files;
+                        }
+                    }
+                }
+                drop(chunk_tx);
+            });
+
+            for _ in 0..workers {
+                let rx = Arc::clone(&chunk_rx);
+                let tx = parsed_tx.clone();
+                let rules = config.filter_rules.clone();
+                let rm_sp = config.remove_space_logins;
+                let norm_ph = config.normalize_phones;
+                let prog_w = Arc::clone(progress);
+                s.spawn(move || {
+                    lower_current_thread_priority();
+                    let mut clean_buf = Vec::with_capacity(1024);
+                    let mut norm_buf = Vec::with_capacity(1024);
+                    loop {
+                        if !prog_w.wait_if_paused() {
+                            break;
+                        }
+                        let batch = {
+                            let Ok(g) = rx.lock() else { break };
+                            match g.recv() {
+                                Ok(b) => b,
+                                Err(_) => break,
+                            }
+                        };
+                        let raw_bytes = batch.len() as u64;
+                        let mut data = Vec::with_capacity(batch.len());
+                        let mut entries = Vec::with_capacity(batch.len() / 48 + 64);
+                        for raw in batch.split(|&b| b == b'\n') {
+                            if raw.is_empty() {
+                                continue;
+                            }
+                            if let Some(slice) = sanitize_and_filter_stream_line(
+                                raw,
+                                &rules,
+                                rm_sp,
+                                norm_ph,
+                                &mut clean_buf,
+                                &mut norm_buf,
+                            ) {
+                                let off = data.len() as u32;
+                                data.extend_from_slice(slice);
+                                data.push(b'\n');
+                                entries.push((off, (slice.len() + 1) as u32, fast_hash64(slice)));
+                            }
+                        }
+                        if tx
+                            .send(ParsedCheckBatch {
+                                data,
+                                entries,
+                                raw_bytes,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(parsed_tx);
+
+            let mut last_notify = Instant::now();
+            let mut local_bytes = 0u64;
+            let mut local_checked = 0u64;
+            let mut local_priv = 0u64;
+            let mut local_pub = 0u64;
+
+            for pb in parsed_rx {
+                if writer_broken {
+                    break;
+                }
+                local_bytes += pb.raw_bytes;
+                local_checked += pb.entries.len() as u64;
+                for (off, len, h) in pb.entries {
+                    let is_private = if config.dedup_private {
+                        index.insert(h)
+                    } else {
+                        !index.contains(h)
+                    };
+                    let s = off as usize;
+                    let e = s + len as usize;
+                    if is_private {
+                        local_priv += 1;
+                        priv_buf.extend_from_slice(&pb.data[s..e]);
+                        if priv_buf.len() >= 2 * 1024 * 1024 {
+                            let chunk = std::mem::replace(
+                                &mut priv_buf,
+                                Vec::with_capacity(2 * 1024 * 1024),
+                            );
+                            if write_tx.send(ApWriteMsg::Private(chunk)).is_err() {
+                                writer_broken = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        local_pub += 1;
+                        if save_public {
+                            pub_buf.extend_from_slice(&pb.data[s..e]);
+                            if pub_buf.len() >= 1024 * 1024 {
+                                let chunk = std::mem::replace(
+                                    &mut pub_buf,
+                                    Vec::with_capacity(1024 * 1024),
+                                );
+                                if write_tx.send(ApWriteMsg::Public(chunk)).is_err() {
+                                    writer_broken = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if last_notify.elapsed().as_millis() >= 60 {
+                    last_notify = Instant::now();
+                    progress
+                        .processed_bytes
+                        .fetch_add(local_bytes, Ordering::Relaxed);
+                    progress
+                        .checked_lines
+                        .fetch_add(local_checked, Ordering::Relaxed);
+                    progress
+                        .private_lines
+                        .fetch_add(local_priv, Ordering::Relaxed);
+                    progress
+                        .public_lines
+                        .fetch_add(local_pub, Ordering::Relaxed);
+                    local_bytes = 0;
+                    local_checked = 0;
+                    local_priv = 0;
+                    local_pub = 0;
+                    on_update();
+                }
+            }
+            progress
+                .processed_bytes
+                .fetch_add(local_bytes, Ordering::Relaxed);
+            progress
+                .checked_lines
+                .fetch_add(local_checked, Ordering::Relaxed);
+            progress
+                .private_lines
+                .fetch_add(local_priv, Ordering::Relaxed);
+            progress
+                .public_lines
+                .fetch_add(local_pub, Ordering::Relaxed);
+            on_update();
+        });
     }
 
-    if let Some(mut w) = priv_writer {
-        let _ = w.flush();
+    if !writer_broken && !priv_buf.is_empty() {
+        let _ = write_tx.send(ApWriteMsg::Private(priv_buf));
     }
-    if let Some(mut w) = pub_writer {
-        let _ = w.flush();
+    if !writer_broken && !pub_buf.is_empty() {
+        let _ = write_tx.send(ApWriteMsg::Public(pub_buf));
     }
-    if let Some(mut bw) = base_appender {
-        let _ = bw.flush();
-    }
+    drop(write_tx);
+    let _ = writer_handle.join();
     std::thread::spawn(move || drop(index));
 
+    if let Ok(mut g) = read_err2.lock() {
+        if let Some(err) = g.take() {
+            return Err(err);
+        }
+    }
+    if let Ok(mut g) = write_err.lock() {
+        if let Some(err) = g.take() {
+            return Err(err);
+        }
+    }
+
     if config.sort_by_length && !progress.cancelled.load(Ordering::Relaxed) {
+        let mut targets = Vec::new();
         if priv_path.exists() {
-            let _ = crate::joiner::sort_file_by_length(&priv_path);
+            targets.push(priv_path.clone());
         }
         if config.save_public && pub_path.exists() {
-            let _ = crate::joiner::sort_file_by_length(&pub_path);
+            targets.push(pub_path.clone());
+        }
+        if !targets.is_empty() {
+            let _ = crate::joiner::sort_files_by_length_parallel(&targets, &|| {
+                progress.wait_if_paused()
+            });
         }
     }
 
@@ -656,13 +859,10 @@ mod tests {
             dedup_private: true,
             save_public: true,
             append_to_base: true,
-            strip_spaces: false,
             sort_by_length: false,
             remove_space_logins: false,
             normalize_phones: false,
-            exclude_http: false,
-            exclude_android: false,
-            excluded_line_patterns: Vec::new(),
+            filter_rules: FilterRules::default(),
         };
         run_antipublic_job(&cfg, &progress, &|| {}).unwrap();
 

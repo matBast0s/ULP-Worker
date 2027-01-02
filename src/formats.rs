@@ -266,7 +266,7 @@ pub fn has_box_drawing(s: &str) -> bool {
     })
 }
 
-/// Проверяет, относится ли строка к не-web схемам вроде `android://`, `intent://` и т.п. (0 аллокаций).
+/// Проверяет, относится ли строка к не-web / мусорным схемам вроде `android://`, `smtp://`, `file://`, `ht3ps://` и т.п. (0 аллокаций).
 fn has_junk_scheme(s: &str) -> bool {
     let rest = if starts_with_ascii_ci(s, "https://") {
         &s[8..]
@@ -284,9 +284,51 @@ fn has_junk_scheme(s: &str) -> bool {
         "ms-windows-store://",
         "chrome://",
         "chrome-extension://",
+        "chrome-untrusted://",
         "moz-extension://",
+        "moz-icon://",
+        "edge://",
+        "brave://",
+        "opera://",
+        "vivaldi://",
+        "file://",
+        "smtp://",
+        "smtps://",
+        "imap://",
+        "imaps://",
+        "pop3://",
+        "pop3s://",
+        "sftp://",
+        "ssh://",
+        "oauth://",
+        "systemevents://",
+        "about:blank",
+        "view-source:",
+        "javascript:",
+        "mailto:",
+        "data:",
+        "blob:",
+        "tel:",
+        "ws://",
+        "wss://",
     ] {
         if starts_with_ascii_ci(rest, bad) {
+            return true;
+        }
+    }
+    // Обфусцированные схемы вида `ht3ps://`, `ht5ps://`, `ht2p://`
+    let rb = rest.as_bytes();
+    if rb.len() >= 7
+        && rb[0].eq_ignore_ascii_case(&b'h')
+        && rb[1].eq_ignore_ascii_case(&b't')
+        && rb[2].is_ascii_digit()
+    {
+        if (rb.len() >= 8
+            && rb[3].eq_ignore_ascii_case(&b'p')
+            && rb[4].eq_ignore_ascii_case(&b's')
+            && &rb[5..8] == b"://")
+            || (rb[3].eq_ignore_ascii_case(&b'p') && &rb[4..7] == b"://")
+        {
             return true;
         }
     }
@@ -422,11 +464,12 @@ pub fn is_ad_line(line: &str) -> bool {
                     return true;
                 }
             }
-            // 4. `@handle` рекламные каналы и `Admin - @logslead` (только в позиции `@`!)
+            // 4. `@handle` рекламные каналы и `Admin - @logslead` / `@logseth` (только в позиции `@`!)
             b'@' => {
                 if (rem.len() >= 8
                     && (rem[..8].eq_ignore_ascii_case(b"@rmsopss")
-                        || rem[..8].eq_ignore_ascii_case(b"@link_tg")))
+                        || rem[..8].eq_ignore_ascii_case(b"@link_tg")
+                        || rem[..8].eq_ignore_ascii_case(b"@logseth")))
                     || (rem.len() >= 9 && rem[..9].eq_ignore_ascii_case(b"@logslead"))
                     || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"@clou_d123"))
                     || (rem.len() >= 11 && rem[..11].eq_ignore_ascii_case(b"@be_st_data"))
@@ -454,22 +497,25 @@ pub fn is_ad_line(line: &str) -> bool {
                     return true;
                 }
             }
-            // 6. `use-brouser`, `use--brouser`, `use-browser`, `use brave browser`
+            // 6. `use-brouser`, `use--brouser`, `use-browser`, `use brave browser`, `usebravebrowser`
             b'u' => {
                 if (rem.len() >= 11
                     && (rem[..11].eq_ignore_ascii_case(b"use-brouser")
                         || rem[..11].eq_ignore_ascii_case(b"use-browser")))
                     || (rem.len() >= 12 && rem[..12].eq_ignore_ascii_case(b"use--brouser"))
+                    || (rem.len() >= 15 && rem[..15].eq_ignore_ascii_case(b"usebravebrowser"))
                     || (rem.len() >= 17 && rem[..17].eq_ignore_ascii_case(b"use brave browser"))
                 {
                     return true;
                 }
             }
-            // 7. `discord.gg/`, `discord.com/invite/`, `d4ta_`, `d1r3c7_`, `d41ly_`, `data-this-`, `dump ulp`
+            // 7. `discord.gg/`, `discord.com/invite/`, `d4ta_`, `d1r3c7_`, `d41ly_`, `data-this-`, `dump ulp`, `dumpulp`
             b'd' => {
                 if (rem.len() >= 5 && rem[..5].eq_ignore_ascii_case(b"d4ta_"))
                     || (rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"d41ly_"))
-                    || (rem.len() >= 7 && rem[..7].eq_ignore_ascii_case(b"d1r3c7_"))
+                    || (rem.len() >= 7
+                        && (rem[..7].eq_ignore_ascii_case(b"d1r3c7_")
+                            || rem[..7].eq_ignore_ascii_case(b"dumpulp")))
                     || (rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"dump ulp"))
                     || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"data-this-"))
                     || (rem.len() >= 11 && rem[..11].eq_ignore_ascii_case(b"discord.gg/"))
@@ -481,9 +527,10 @@ pub fn is_ad_line(line: &str) -> bool {
                     has_bot_kw = true;
                 }
             }
-            // 8. `l1nk_`, `located on web3`, `logs`
+            // 8. `l1nk_`, `located on web3`, `locatedonweb3`, `logs`
             b'l' => {
                 if (rem.len() >= 5 && rem[..5].eq_ignore_ascii_case(b"l1nk_"))
+                    || (rem.len() >= 13 && rem[..13].eq_ignore_ascii_case(b"locatedonweb3"))
                     || (rem.len() >= 15 && rem[..15].eq_ignore_ascii_case(b"located on web3"))
                 {
                     return true;
@@ -543,7 +590,9 @@ pub fn is_ad_line(line: &str) -> bool {
                 return true;
             }
             b'a' if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"ad_mi-n-") => return true,
-            b'v' if rem.len() >= 21 && rem[..21].eq_ignore_ascii_case(b"via standard browsers") => {
+            b'v' if (rem.len() >= 19 && rem[..19].eq_ignore_ascii_case(b"viastandardbrowsers"))
+                || (rem.len() >= 21 && rem[..21].eq_ignore_ascii_case(b"via standard browsers")) =>
+            {
                 return true;
             }
             _ => {}
@@ -573,6 +622,7 @@ pub fn is_ad_line(line: &str) -> bool {
 /// (для потоковых утилит: Склейщик, Удаление дублей, Разделитель, AntiPublic).
 /// Использует сверхбыстрый zero-parse fast path: для ~98% обычных строк без пробелов и телефонов
 /// вообще не вызывает `parse_line_outcome`.
+#[allow(dead_code)]
 #[inline]
 pub fn apply_global_line_opts<'a>(
     slice: &'a [u8],
@@ -620,26 +670,203 @@ pub fn apply_global_line_opts<'a>(
     let Ok(s) = std::str::from_utf8(slice) else {
         return Some(slice);
     };
-    let ParseOutcome::Valid(rec) = parse_line_outcome(s, true, true, &[]) else {
-        return Some(slice);
+    match parse_line_outcome(s, true, true, &[]) {
+        ParseOutcome::Junk => return None,
+        ParseOutcome::Unknown => return Some(slice),
+        ParseOutcome::Valid(rec) => {
+            let kind = rec.kind();
+            let is_num = matches!(kind, RecordKind::UrlNumPass | RecordKind::NumPass);
+            if remove_space_logins
+                && !(normalize_phones && is_num)
+                && (rec.login.contains(' ') || rec.login.contains('\t'))
+            {
+                return None;
+            }
+            if normalize_phones
+                && is_num
+                && rec.login.bytes().any(|b| !b.is_ascii_digit())
+            {
+                out_buf.clear();
+                rec.write_colon_line_opts(out_buf, true);
+                return Some(&out_buf[..]);
+            }
+            Some(slice)
+        }
+    }
+}
+
+/// Единый быстрый конвейер очистки и фильтрации сырой строки для потоковых модулей
+/// (Склейщик, Удаление дублей, Разделитель, AntiPublic).
+/// Применяет `clean_raw_line_bytes` (BOM, пробелы, код страны, NUL-байты),
+/// `is_raw_ad_or_garbage` (реклама, псевдографика, битый UTF-8, smtp/imap/file/ht3ps и т.д.),
+/// все глобальные `FilterRules` и опции `remove_space_logins` / `normalize_phones`.
+#[inline]
+pub fn sanitize_and_filter_stream_line<'a>(
+    raw: &'a [u8],
+    rules: &FilterRules,
+    remove_space_logins: bool,
+    normalize_phones: bool,
+    clean_buf: &'a mut Vec<u8>,
+    norm_buf: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    let mut slice = raw;
+    while let Some(&last) = slice.last() {
+        if last == b'\n' || last == b'\r' {
+            slice = &slice[..slice.len() - 1];
+        } else {
+            break;
+        }
+    }
+    // Сначала чистим BOM/ведущие пробелы/код страны БЕЗ удаления внутренних пробелов,
+    // чтобы `is_raw_ad_or_garbage` видел пробелы в баннерах (`DUMP ULP // BASE 34`, `Admin - @handle`, `Use Brave browser...`).
+    let pre_len = {
+        let mut pre = slice;
+        while let Some(rest) = pre.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            pre = rest;
+        }
+        let mut start = 0;
+        while start < pre.len() && (pre[start] == b' ' || pre[start] == b'\t') {
+            start += 1;
+        }
+        pre = strip_country_prefix_bytes(&pre[start..]);
+        if pre.is_empty() {
+            return None;
+        }
+        if rules.ascii_only && !pre.is_ascii() {
+            return None;
+        }
+        if is_raw_ad_or_garbage(pre) || rules.should_exclude_raw_line(pre) {
+            return None;
+        }
+        pre.len()
     };
-    let kind = rec.kind();
-    let is_num = matches!(kind, RecordKind::UrlNumPass | RecordKind::NumPass);
-    if remove_space_logins
-        && !(normalize_phones && is_num)
-        && (rec.login.contains(' ') || rec.login.contains('\t'))
+    let slice = clean_raw_line_bytes(slice, rules.strip_spaces, clean_buf);
+    if slice.is_empty() {
+        return None;
+    }
+    // Если удаление NUL/пробелов изменило строку (например `ht 2ps://...` -> `ht2ps://...`),
+    // повторно проверяем её на мусорные схемы и правила.
+    if slice.len() != pre_len
+        && (is_raw_ad_or_garbage(slice) || rules.should_exclude_raw_line(slice))
     {
         return None;
     }
-    if normalize_phones
-        && is_num
-        && rec.login.bytes().any(|b| !b.is_ascii_digit())
-    {
-        out_buf.clear();
-        rec.write_colon_line_opts(out_buf, true);
-        return Some(&out_buf[..]);
+    if rules.exclude_telegram {
+        if let Ok(s) = std::str::from_utf8(slice) {
+            if contains_ascii_ci(s, "t.me/")
+                || contains_ascii_ci(s, "telegram.me")
+                || contains_ascii_ci(s, "telegram.org")
+                || contains_ascii_ci(s, "telegram.dog")
+            {
+                return None;
+            }
+        }
     }
-    Some(slice)
+
+    // Пустой/сломанный колоночный мусор вида `::`, `::6`, `:5:`
+    if slice.first() == Some(&b':') || slice.last() == Some(&b':') {
+        return None;
+    }
+
+    let has_len_limits = rules.min_login_len > 0
+        || rules.max_login_len > 0
+        || rules.min_pass_len > 0
+        || rules.max_pass_len > 0
+        || rules.min_url_len > 0
+        || rules.max_url_len > 0;
+    let has_ip_filter = rules.exclude_local_ips
+        || (rules.exclude_custom_ips && !rules.excluded_ip_masks.is_empty());
+    let has_junk_pw = rules.filter_junk_passwords && !rules.junk_passwords.is_empty();
+    let has_space = slice.contains(&b' ') || slice.contains(&b'\t');
+    let need_space_check = remove_space_logins && has_space;
+
+    let need_phone_check = if normalize_phones {
+        if let Some(last_colon) = slice.iter().rposition(|&b| b == b':') {
+            let before = &slice[..last_colon];
+            let login_bytes = match before.iter().rposition(|&b| b == b':') {
+                Some(prev) => &before[prev + 1..],
+                None => before,
+            };
+            !login_bytes.is_empty()
+                && !login_bytes
+                    .iter()
+                    .any(|&b| b.is_ascii_alphabetic() || b == b'@')
+                && login_bytes.iter().any(|&b| !b.is_ascii_digit())
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !has_len_limits && !has_ip_filter && !has_junk_pw && !need_space_check && !need_phone_check {
+        return Some(slice);
+    }
+
+    let Ok(s) = std::str::from_utf8(slice) else {
+        return None;
+    };
+
+    match parse_line_outcome_prechecked(s, true, true, &[]) {
+        ParseOutcome::Junk => None,
+        ParseOutcome::Valid(rec) => {
+            if rules.should_exclude_record(&rec) {
+                return None;
+            }
+            let kind = rec.kind();
+            let is_num = matches!(kind, RecordKind::UrlNumPass | RecordKind::NumPass);
+            if normalize_phones && is_num && (rules.min_login_len > 0 || rules.max_login_len > 0) {
+                let digits_len = rec.login.bytes().filter(|b| b.is_ascii_digit()).count();
+                if (rules.min_login_len > 0 && digits_len < rules.min_login_len)
+                    || (rules.max_login_len > 0 && digits_len > rules.max_login_len)
+                {
+                    return None;
+                }
+            }
+            if remove_space_logins
+                && !(normalize_phones && is_num)
+                && (rec.login.contains(' ') || rec.login.contains('\t'))
+            {
+                return None;
+            }
+            if normalize_phones
+                && is_num
+                && rec.login.bytes().any(|b| !b.is_ascii_digit())
+            {
+                norm_buf.clear();
+                rec.write_colon_line_opts(norm_buf, true);
+                return Some(&norm_buf[..]);
+            }
+            Some(slice)
+        }
+        ParseOutcome::Unknown => {
+            if s.contains(':') {
+                if need_space_check {
+                    if let Some(first_c) = s.find(':') {
+                        let head = &s[..first_c];
+                        if head.contains(' ') || head.contains('\t') {
+                            return None;
+                        }
+                    }
+                }
+                if has_junk_pw {
+                    for part in s.split(':') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            continue;
+                        }
+                        for pat in &rules.junk_passwords {
+                            let pat = pat.trim();
+                            if !pat.is_empty() && wildcard_match_ascii_ci(pat, p) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(slice)
+        }
+    }
 }
 
 /// Быстрая проверка сырой байтовой строки на рекламу, псевдографику, битую кодировку (`` / mojibake / Zalgo) и баннерный мусор.
@@ -814,6 +1041,11 @@ fn is_ad_field(login: &str, pass: &str) -> bool {
     }
 
     if has_banner_repeat(login) || has_banner_repeat(pass) {
+        return true;
+    }
+
+    // Склеенный многострочный мусор внутри пароля (`Pedro2003:tbcrahul:pqrs@567:/::[fail]`, `...:/:...`)
+    if pass.contains(":/:") || (pass.contains("::") && pass.bytes().filter(|&b| b == b':').count() >= 3) {
         return true;
     }
 
@@ -1475,7 +1707,9 @@ pub fn is_android_line_bytes(slice: &[u8]) -> bool {
     } else {
         s
     };
-    if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"android://") {
+    if (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"android://"))
+        || (rest.len() >= 13 && rest[..13].eq_ignore_ascii_case(b"androidapp://"))
+    {
         return true;
     }
     let head = &s[..s.len().min(28)];
@@ -1502,9 +1736,27 @@ pub fn parse_line_outcome<'a>(
     if has_box_drawing(line) || has_broken_encoding(line) || has_junk_scheme(line) || is_ad_line(line) {
         return ParseOutcome::Junk;
     }
+    parse_line_outcome_prechecked(line, use_colon, use_pipe, custom_formats)
+}
+
+#[inline]
+fn parse_line_outcome_prechecked<'a>(
+    line: &'a str,
+    use_colon: bool,
+    use_pipe: bool,
+    custom_formats: &[CustomFormat],
+) -> ParseOutcome<'a> {
 
     let validate = |rec: ParsedRecord<'a>| -> ParseOutcome<'a> {
-        if is_placeholder_value(rec.login)
+        if rec.login.contains("://")
+            || (rec.login.eq_ignore_ascii_case("about") && rec.pass.eq_ignore_ascii_case("blank"))
+            || (rec.pass.starts_with("//")
+                && rec
+                    .login
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+            || has_junk_scheme(rec.login)
+            || is_placeholder_value(rec.login)
             || is_placeholder_value(rec.pass)
             || is_ad_field(rec.login, rec.pass)
         {
@@ -1531,6 +1783,13 @@ pub fn parse_line_outcome<'a>(
     if use_colon && line.contains(':') {
         if let Some(rec) = parse_colon_url(line) {
             return validate(rec);
+        }
+        // Если строка начинается с http:// / https:// / ftp://, но не разобралась (битый хост вроде `https://ul:2:2` или `https://--:wph:wph`) — это Junk
+        if starts_with_ascii_ci(line, "https://")
+            || starts_with_ascii_ci(line, "http://")
+            || starts_with_ascii_ci(line, "ftp://")
+        {
+            return ParseOutcome::Junk;
         }
     }
 
@@ -1805,12 +2064,16 @@ impl FilterRules {
         if self.filter_junk_passwords && !self.junk_passwords.is_empty() {
             let p = rec.pass.trim();
             let l = rec.login.trim();
+            let p_tail = p.rsplit(':').next().unwrap_or(p).trim();
             for pat in &self.junk_passwords {
                 let pat = pat.trim();
                 if pat.is_empty() {
                     continue;
                 }
-                if wildcard_match_ascii_ci(pat, p) || wildcard_match_ascii_ci(pat, l) {
+                if wildcard_match_ascii_ci(pat, p)
+                    || wildcard_match_ascii_ci(pat, l)
+                    || (p_tail.len() != p.len() && wildcard_match_ascii_ci(pat, p_tail))
+                {
                     return true;
                 }
             }
@@ -1920,9 +2183,17 @@ pub fn is_local_host(host: &str) -> bool {
 
 /// Быстрый регистронезависимый glob-матчер с поддержкой `*` (0 аллокаций).
 /// Пример: `192.168.*.*`, `127.*`, `[ENCRYPTED]*`, `*none*`.
+#[inline]
 pub fn wildcard_match_ascii_ci(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();
+    if let Some(&p0) = p.first() {
+        if p0 != b'*' {
+            if t.is_empty() || !p0.eq_ignore_ascii_case(&t[0]) {
+                return false;
+            }
+        }
+    }
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti: usize = 0;
@@ -2123,6 +2394,249 @@ pub fn serialize_filter_rules_str(rules: &FilterRules) -> String {
 pub fn load_legacy_filter_rules() -> Option<FilterRules> {
     let content = std::fs::read_to_string(rules_config_path()).ok()?;
     Some(parse_filter_rules_str(&content))
+}
+
+// =============================================================================
+// Адаптивный дедупликатор (`AdaptiveHashSet`) для работы с миллиардами строк:
+// - До порога по RAM (`exact_limit`, ~90 млн на 16 ГБ ПК): точный 256-шардовый `HashSet<u64>`
+//   с поворотом `rotate_left(8)` для корректного SIMD-тега h2 в hashbrown.
+// - При превышении порога: однократный перенос всех хешей в кэш-линейный Blocked Bloom Filter
+//   фиксированного размера (1 ГБ на 16 ГБ ПК, 2 ГБ на 32+ ГБ ПК) и немедленное освобождение HashSet.
+//   Дальше RAM строго постоянна, без rehash, без свопа и без фризов даже на 1–5+ млрд строк.
+// =============================================================================
+
+#[cfg(windows)]
+fn total_physical_ram_bytes() -> u64 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    unsafe {
+        if GlobalMemoryStatusEx(&mut st) != 0 && st.ull_total_phys > 0 {
+            return st.ull_total_phys;
+        }
+    }
+    16u64 * 1024 * 1024 * 1024
+}
+
+#[cfg(not(windows))]
+fn total_physical_ram_bytes() -> u64 {
+    16u64 * 1024 * 1024 * 1024
+}
+
+#[derive(Default)]
+struct RotatedIdentityHasher(u64);
+impl std::hash::Hasher for RotatedIdentityHasher {
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {}
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        // Верхние 8 бит уже использованы для выбора шарда (0..255).
+        // Поворот отдаёт hashbrown 7 независимых бит для SIMD-тега h2.
+        self.0 = i.rotate_left(8);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct RotatedIdentityBuildHasher;
+impl std::hash::BuildHasher for RotatedIdentityBuildHasher {
+    type Hasher = RotatedIdentityHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        RotatedIdentityHasher(0)
+    }
+}
+
+struct BlockedBloom {
+    blocks: Vec<[u64; 8]>,
+    mask: usize,
+}
+
+impl BlockedBloom {
+    fn new(size_bytes: usize) -> Self {
+        let num_blocks = (size_bytes / 64).max(1024).next_power_of_two();
+        Self {
+            blocks: vec![[0u64; 8]; num_blocks],
+            mask: num_blocks - 1,
+        }
+    }
+
+    #[inline]
+    fn bits(h: u64) -> [usize; 6] {
+        let h2 = h.rotate_right(32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        [
+            ((h >> 32) as usize) & 511,
+            ((h >> 41) as usize) & 511,
+            ((h >> 50) as usize) & 511,
+            (h2 as usize) & 511,
+            ((h2 >> 9) as usize) & 511,
+            ((h2 >> 18) as usize) & 511,
+        ]
+    }
+
+    #[inline]
+    fn insert(&mut self, h: u64) -> bool {
+        let blk = &mut self.blocks[(h as usize) & self.mask];
+        let mut all_set = true;
+        for bit in Self::bits(h) {
+            let w = bit >> 6;
+            let m = 1u64 << (bit & 63);
+            if (blk[w] & m) == 0 {
+                all_set = false;
+                blk[w] |= m;
+            }
+        }
+        !all_set
+    }
+
+    #[inline]
+    fn contains(&self, h: u64) -> bool {
+        let blk = &self.blocks[(h as usize) & self.mask];
+        for bit in Self::bits(h) {
+            let w = bit >> 6;
+            let m = 1u64 << (bit & 63);
+            if (blk[w] & m) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+enum AdaptiveInner {
+    Exact {
+        shards: Vec<std::collections::HashSet<u64, RotatedIdentityBuildHasher>>,
+        count: usize,
+        limit: usize,
+        bloom_bytes: usize,
+    },
+    Bloom(BlockedBloom),
+}
+
+pub struct AdaptiveHashSet {
+    inner: AdaptiveInner,
+}
+
+impl AdaptiveHashSet {
+    pub fn new() -> Self {
+        let ram = total_physical_ram_bytes();
+        let gb = 1024u64 * 1024 * 1024;
+        let (limit, bloom_bytes) = if ram >= 28 * gb {
+            (150_000_000usize, 2usize << 30)
+        } else if ram >= 12 * gb {
+            (90_000_000usize, 1usize << 30)
+        } else if ram >= 6 * gb {
+            (45_000_000usize, 512usize << 20)
+        } else {
+            (20_000_000usize, 256usize << 20)
+        };
+        Self::with_limits(limit, bloom_bytes)
+    }
+
+    pub fn with_limits(exact_limit: usize, bloom_bytes: usize) -> Self {
+        let mut shards = Vec::with_capacity(256);
+        for _ in 0..256 {
+            shards.push(std::collections::HashSet::with_hasher(
+                RotatedIdentityBuildHasher,
+            ));
+        }
+        Self {
+            inner: AdaptiveInner::Exact {
+                shards,
+                count: 0,
+                limit: exact_limit.max(1024),
+                bloom_bytes: bloom_bytes.max(64 * 1024),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, hash: u64) -> bool {
+        match &mut self.inner {
+            AdaptiveInner::Exact {
+                shards,
+                count,
+                limit,
+                ..
+            } => {
+                let idx = (hash >> 56) as usize;
+                if shards[idx].insert(hash) {
+                    *count += 1;
+                    if *count >= *limit {
+                        self.promote_to_bloom();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            AdaptiveInner::Bloom(bloom) => bloom.insert(hash),
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, hash: u64) -> bool {
+        match &self.inner {
+            AdaptiveInner::Exact { shards, .. } => {
+                let idx = (hash >> 56) as usize;
+                shards[idx].contains(&hash)
+            }
+            AdaptiveInner::Bloom(bloom) => bloom.contains(hash),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_bloom(&self) -> bool {
+        matches!(self.inner, AdaptiveInner::Bloom(_))
+    }
+
+    #[cold]
+    fn promote_to_bloom(&mut self) {
+        let AdaptiveInner::Exact {
+            shards,
+            bloom_bytes,
+            ..
+        } = &mut self.inner
+        else {
+            return;
+        };
+        let mut bloom = BlockedBloom::new(*bloom_bytes);
+        let old_shards = std::mem::take(shards);
+        for shard in &old_shards {
+            for &h in shard {
+                bloom.insert(h);
+            }
+        }
+        self.inner = AdaptiveInner::Bloom(bloom);
+        // Освобождаем старые шарды в фоне, чтобы не было паузы на dealloc
+        std::thread::spawn(move || drop(old_shards));
+    }
 }
 
 #[cfg(test)]

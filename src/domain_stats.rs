@@ -491,14 +491,26 @@ pub(crate) fn run_domain_stats_job<F: Fn() + Send + Sync>(
             .store(global_counts.len() as u64, Ordering::Relaxed);
         progress.top_hit_count.store(max_hit, Ordering::Relaxed);
 
-        if last_top_refresh.elapsed().as_millis() >= 600 {
+        if last_top_refresh.elapsed().as_millis() >= 1500 {
             last_top_refresh = Instant::now();
-            let mut top: Vec<(String, u64)> = global_counts
-                .iter()
-                .map(|(k, &v)| (k.clone(), v))
+            use std::cmp::Reverse;
+            use std::collections::BinaryHeap;
+            let mut heap: BinaryHeap<Reverse<(u64, &str)>> = BinaryHeap::with_capacity(51);
+            for (k, &v) in &global_counts {
+                if heap.len() < 50 {
+                    heap.push(Reverse((v, k.as_str())));
+                } else if let Some(&Reverse((min_v, _))) = heap.peek() {
+                    if v > min_v {
+                        heap.pop();
+                        heap.push(Reverse((v, k.as_str())));
+                    }
+                }
+            }
+            let mut top: Vec<(String, u64)> = heap
+                .into_iter()
+                .map(|Reverse((v, k))| (k.to_string(), v))
                 .collect();
             top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            top.truncate(50);
             if let Ok(mut g) = progress.top_preview.lock() {
                 *g = top;
             }

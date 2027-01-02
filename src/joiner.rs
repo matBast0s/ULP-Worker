@@ -3,10 +3,10 @@
 //! опционально удаляя дубликаты за O(1) через шардированный 64-битный HashSet
 //! без фризов UI и с поддержкой Паузы / Остановки.
 
+use crate::formats::{sanitize_and_filter_stream_line, AdaptiveHashSet, FilterRules};
 use crate::splitter::{count_newlines_fast, exe_dir, local_timestamp_str};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -19,13 +19,10 @@ pub struct JoinConfig {
     pub output_dir: Option<PathBuf>,
     pub remove_duplicates: bool,
     pub shuffle: bool,
-    pub strip_spaces: bool,
     pub sort_by_length: bool,
     pub remove_space_logins: bool,
     pub normalize_phones: bool,
-    pub exclude_http: bool,
-    pub exclude_android: bool,
-    pub excluded_line_patterns: Vec<String>,
+    pub filter_rules: FilterRules,
     /// Для «Удаления дублей»: заменять исходные файлы на месте (через безопасный `.ulp_tmp`).
     pub overwrite_in_place: bool,
 }
@@ -44,57 +41,13 @@ pub struct ChunkConfig {
     /// Для `ByLines` — количество строк в одном файле; для `BySizeMb` — размер в МБ.
     pub limit: u64,
     pub remove_duplicates: bool,
-    pub strip_spaces: bool,
     pub sort_by_length: bool,
     pub remove_space_logins: bool,
     pub normalize_phones: bool,
-    pub exclude_http: bool,
-    pub exclude_android: bool,
-    pub excluded_line_patterns: Vec<String>,
+    pub filter_rules: FilterRules,
 }
 
-#[derive(Default)]
-struct IdentityHasher(u64);
-impl Hasher for IdentityHasher {
-    #[inline]
-    fn write(&mut self, _bytes: &[u8]) {}
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i;
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-#[derive(Default, Clone, Copy)]
-struct IdentityBuildHasher;
-impl BuildHasher for IdentityBuildHasher {
-    type Hasher = IdentityHasher;
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        IdentityHasher(0)
-    }
-}
-
-const SHARD_COUNT: usize = 256;
-struct ShardedHashSet {
-    shards: Vec<HashSet<u64, IdentityBuildHasher>>,
-}
-impl ShardedHashSet {
-    fn new() -> Self {
-        let mut shards = Vec::with_capacity(SHARD_COUNT);
-        for _ in 0..SHARD_COUNT {
-            shards.push(HashSet::with_hasher(IdentityBuildHasher));
-        }
-        Self { shards }
-    }
-    #[inline]
-    fn insert(&mut self, hash: u64) -> bool {
-        let idx = (hash >> 56) as usize;
-        self.shards[idx].insert(hash)
-    }
-}
+type ShardedHashSet = AdaptiveHashSet;
 
 #[inline]
 fn fast_hash64(bytes: &[u8]) -> u64 {
@@ -430,6 +383,80 @@ fn shuffle_file_lines(path: &Path) -> Result<(), String> {
 
 /// O(N) counting sort строк по длине (0 сравнений для длин 0..=512, всего 8 байт на строку).
 /// При записи использует один вызов `write_all(&raw[s..=e])`, если после строки уже идёт `\n`.
+/// Сверхбыстрый SWAR-поиск `\n` (8 байт за итерацию без внешних крейтов).
+#[inline]
+fn find_nl_fast(hay: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+
+    let len = hay.len();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            hay[i],
+            hay[i + 1],
+            hay[i + 2],
+            hay[i + 3],
+            hay[i + 4],
+            hay[i + 5],
+            hay[i + 6],
+            hay[i + 7],
+        ]);
+        let x = word ^ NL;
+        let has_zero = x.wrapping_sub(LO) & !x & HI;
+        if has_zero != 0 {
+            #[cfg(target_endian = "little")]
+            let tz = (has_zero.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let tz = (has_zero.leading_zeros() >> 3) as usize;
+            return Some(i + tz);
+        }
+        i += 8;
+    }
+    while i < len {
+        if hay[i] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Проверяет за 1 SWAR-проход, отсортирован ли уже буфер по длине (и без `\r`/пустых строк).
+fn is_buffer_already_sorted(raw: &[u8]) -> bool {
+    let n = raw.len();
+    let mut pos = 0usize;
+    let mut prev_len = 0usize;
+    while pos < n {
+        let start = pos;
+        let end = match find_nl_fast(&raw[pos..]) {
+            Some(rel) => {
+                pos += rel + 1;
+                start + rel
+            }
+            None => {
+                pos = n;
+                n
+            }
+        };
+        if end > start && raw[end - 1] == b'\r' {
+            return false;
+        }
+        let len = end - start;
+        if len == 0 {
+            return false;
+        }
+        if len < prev_len {
+            return false;
+        }
+        prev_len = len;
+    }
+    true
+}
+
+/// O(N) counting sort строк по длине (0 сравнений для длин 0..=512, SWAR-поиск `\n`).
+/// При записи использует один вызов `write_all(&raw[s..=e])`, если после строки уже идёт `\n`.
 fn write_sorted_by_length_counting(raw: &[u8], out_w: &mut BufWriter<File>) -> Result<(), String> {
     const MAX_DIRECT: usize = 512;
     let mut counts = [0u32; MAX_DIRECT + 1];
@@ -440,7 +467,7 @@ fn write_sorted_by_length_counting(raw: &[u8], out_w: &mut BufWriter<File>) -> R
     let mut pos = 0usize;
     while pos < n {
         let start = pos;
-        let end = match raw[pos..].iter().position(|&b| b == b'\n') {
+        let end = match find_nl_fast(&raw[pos..]) {
             Some(rel) => {
                 pos += rel + 1;
                 start + rel
@@ -477,7 +504,7 @@ fn write_sorted_by_length_counting(raw: &[u8], out_w: &mut BufWriter<File>) -> R
     pos = 0;
     while pos < n {
         let start = pos;
-        let end = match raw[pos..].iter().position(|&b| b == b'\n') {
+        let end = match find_nl_fast(&raw[pos..]) {
             Some(rel) => {
                 pos += rel + 1;
                 start + rel
@@ -540,13 +567,16 @@ fn write_sorted_by_length_counting(raw: &[u8], out_w: &mut BufWriter<File>) -> R
 }
 
 /// Сортирует текстовый файл по длине строк (от коротких к длинным) для файлов ЛЮБОГО размера.
+#[allow(dead_code)]
 pub fn sort_file_by_length(path: &Path) -> Result<(), String> {
     sort_file_by_length_ctrl(path, &|| true)
 }
 
 /// Сортирует текстовый файл по длине строк с поддержкой паузы/отмены (`wait_continue` -> `false` при отмене):
-/// - `<= 512 МБ`: сверхбыстрый O(N) counting sort в памяти (0 сравнений);
-/// - `> 512 МБ`: потоковая разбивка 4-МБ блоками в 64 корзины с 1-МБ буферами + O(N) counting sort каждой корзины.
+/// - `<= 256 МБ`: сверхбыстрый O(N) counting sort в памяти (SWAR `\n`, мгновенный выход если уже отсортирован);
+/// - `> 256 МБ`: потоковая разбивка 4-МБ блоками в **256 точных корзин по длине** (0..254 — точная длина,
+///   255 — `>= 255`) на том же диске; в фазе 2 корзины 1..254 склеиваются чистым последовательным копированием
+///   без повторной сортировки, сортируется только редкий хвост `>= 255`.
 pub fn sort_file_by_length_ctrl<F: Fn() -> bool>(
     path: &Path,
     wait_continue: &F,
@@ -561,24 +591,32 @@ pub fn sort_file_by_length_ctrl<F: Fn() -> bool>(
     if !wait_continue() {
         return Ok(());
     }
-    const IN_MEM_LIMIT: u64 = 512 * 1024 * 1024;
+    const IN_MEM_LIMIT: u64 = 256 * 1024 * 1024;
     if file_len <= IN_MEM_LIMIT {
         let raw = fs::read(path).map_err(|e| format!("Ошибка чтения: {e}"))?;
-        if !wait_continue() {
+        if !wait_continue() || is_buffer_already_sorted(&raw) {
             return Ok(());
         }
         let file = File::create(path).map_err(|e| format!("Ошибка записи: {e}"))?;
-        let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
         write_sorted_by_length_counting(&raw, &mut w)?;
         return w.flush().map_err(|e| format!("Ошибка flush: {e}"));
     }
 
-    // Внешняя сортировка по 64 корзинам длины (шаг 4 байта для 0..252, корзина 63 для 252+)
+    // Внешняя сортировка по 256 точным корзинам длины:
+    // корзины 1..=254 содержат строки СТРОГО одной длины (фаза 2 = чистое линейное копирование 0% CPU!),
+    // корзина 255 — редкие длинные строки (>= 255 байт), сортируется отдельно.
     static SORT_SEQ: AtomicU64 = AtomicU64::new(0);
-    const BUCKETS: usize = 64;
+    const BUCKETS: usize = 256;
+    const LONG_BUCKET: usize = BUCKETS - 1;
     let seq = SORT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_root = exe_dir().join("temp");
-    let tmp_dir = temp_root.join(format!("sortlen_{}_{}", std::process::id(), seq));
+    // Кладём временные корзины рядом с исходным файлом (на том же диске, без кросс-дискового копирования)
+    let temp_parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(exe_dir);
+    let tmp_dir = temp_parent.join(format!(".ulp_sortlen_{}_{}", std::process::id(), seq));
     fs::create_dir_all(&tmp_dir)
         .map_err(|e| format!("Ошибка создания temp для сортировки: {e}"))?;
 
@@ -586,18 +624,18 @@ pub fn sort_file_by_length_ctrl<F: Fn() -> bool>(
     let mut b_paths: Vec<Option<PathBuf>> = (0..BUCKETS).map(|_| None).collect();
     let mut aborted = false;
 
-    // Фаза 1: чанковое чтение по 4 МБ (без read_until и без лишних копирований) + 1-МБ буферы корзин
+    // Фаза 1: чанковое чтение по 4 МБ + SWAR-поиск `\n` + 256-КБ буферы корзин (макс. 64 МБ ОЗУ суммарно)
     {
         let mut src =
             File::open(path).map_err(|e| format!("Ошибка чтения для сортировки: {e}"))?;
         let mut read_buf = vec![0u8; 4 * 1024 * 1024];
-        let mut leftover: Vec<u8> = Vec::with_capacity(4096);
+        let mut leftover: Vec<u8> = Vec::with_capacity(8192);
         let mut process_block = |data: &[u8]| -> Result<(), String> {
             let mut pos = 0usize;
             let n = data.len();
             while pos < n {
                 let start = pos;
-                let end = match data[pos..].iter().position(|&b| b == b'\n') {
+                let end = match find_nl_fast(&data[pos..]) {
                     Some(rel) => {
                         pos += rel + 1;
                         start + rel
@@ -615,12 +653,12 @@ pub fn sort_file_by_length_ctrl<F: Fn() -> bool>(
                 if len == 0 {
                     continue;
                 }
-                let b = (len / 4).min(BUCKETS - 1);
+                let b = len.min(LONG_BUCKET);
                 if b_writers[b].is_none() {
-                    let bp = tmp_dir.join(format!("b_{b:02}.tmp"));
+                    let bp = tmp_dir.join(format!("b_{b:03}.tmp"));
                     let bf = File::create(&bp)
                         .map_err(|e| format!("Ошибка создания корзины сортировки: {e}"))?;
-                    b_writers[b] = Some(BufWriter::with_capacity(1024 * 1024, bf));
+                    b_writers[b] = Some(BufWriter::with_capacity(256 * 1024, bf));
                     b_paths[b] = Some(bp);
                 }
                 if let Some(ref mut w) = b_writers[b] {
@@ -664,7 +702,7 @@ pub fn sort_file_by_length_ctrl<F: Fn() -> bool>(
                 } else {
                     leftover.extend_from_slice(chunk);
                 }
-            } else if let Some(first_nl) = chunk.iter().position(|&b| b == b'\n') {
+            } else if let Some(first_nl) = find_nl_fast(chunk) {
                 leftover.extend_from_slice(&chunk[..=first_nl]);
                 if let Err(e) = process_block(&leftover) {
                     let _ = fs::remove_dir_all(&tmp_dir);
@@ -704,17 +742,17 @@ pub fn sort_file_by_length_ctrl<F: Fn() -> bool>(
 
     if aborted {
         let _ = fs::remove_dir_all(&tmp_dir);
-        let _ = fs::remove_dir(&temp_root);
         return Ok(());
     }
 
-    // Фаза 2: O(N) counting sort каждой корзины и потоковая запись в итоговый файл с 8-МБ буфером
+    // Фаза 2: для точных корзин 1..=254 — чистое потоковое копирование (0 сортировки!),
+    // для длинного хвоста (корзина 255, >= 255 байт) — O(N) counting sort.
     let out_f =
         File::create(path).map_err(|e| format!("Ошибка перезаписи при сортировке: {e}"))?;
     let mut out_w = BufWriter::with_capacity(8 * 1024 * 1024, out_f);
     let mut copy_buf = vec![0u8; 4 * 1024 * 1024];
 
-    for bp_opt in &b_paths {
+    for (b_idx, bp_opt) in b_paths.iter().enumerate() {
         let Some(bp) = bp_opt else {
             continue;
         };
@@ -722,13 +760,12 @@ pub fn sort_file_by_length_ctrl<F: Fn() -> bool>(
             break;
         }
         let b_size = fs::metadata(bp).map(|m| m.len()).unwrap_or(0);
-        if b_size > 0 && b_size <= IN_MEM_LIMIT {
-            if let Ok(raw) = fs::read(bp) {
-                write_sorted_by_length_counting(&raw, &mut out_w)?;
-            }
-        } else if b_size > 0 {
-            // Очень крупная корзина (>512 МБ, все строки в узком диапазоне 4 байт) — потоковое копирование
-            if let Ok(mut bf) = File::open(bp) {
+        if b_size > 0 {
+            if b_idx == LONG_BUCKET && b_size <= IN_MEM_LIMIT * 2 {
+                if let Ok(raw) = fs::read(bp) {
+                    write_sorted_by_length_counting(&raw, &mut out_w)?;
+                }
+            } else if let Ok(mut bf) = File::open(bp) {
                 loop {
                     match bf.read(&mut copy_buf) {
                         Ok(0) => break,
@@ -746,8 +783,58 @@ pub fn sort_file_by_length_ctrl<F: Fn() -> bool>(
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
-    let _ = fs::remove_dir(&temp_root);
     out_w.flush().map_err(|e| format!("Ошибка flush сортировки: {e}"))
+}
+
+/// Параллельно сортирует список файлов по длине строк (до 3 потоков одновременно,
+/// чтобы не раздувать RAM и максимально загрузить NVMe/CPU).
+pub fn sort_files_by_length_parallel<F: Fn() -> bool + Send + Sync>(
+    paths: &[PathBuf],
+    wait_continue: &F,
+) -> Result<(), String> {
+    if paths.len() <= 1 {
+        if let Some(p) = paths.first() {
+            return sort_file_by_length_ctrl(p, wait_continue);
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(3)
+        .min(paths.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                lower_current_thread_priority();
+                loop {
+                    if !wait_continue() {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= paths.len() {
+                        break;
+                    }
+                    if let Err(e) = sort_file_by_length_ctrl(&paths[i], wait_continue) {
+                        if let Ok(mut g) = first_err.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Ok(mut g) = first_err.lock() {
+        if let Some(e) = g.take() {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run_join_job<F: Fn() + Send + Sync>(
@@ -812,6 +899,8 @@ pub(crate) fn run_join_job<F: Fn() + Send + Sync>(
 
     let mut out_buf: Vec<u8> = Vec::with_capacity(2 * 1024 * 1024);
     let mut raw_line: Vec<u8> = Vec::with_capacity(1024);
+    let mut clean_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut norm_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut last_notify = Instant::now();
     let mut written_any = false;
 
@@ -827,7 +916,6 @@ pub(crate) fn run_join_job<F: Fn() + Send + Sync>(
             }
         };
         let mut reader = BufReader::with_capacity(2 * 1024 * 1024, f);
-        let mut first_line = true;
         let mut local_lines = 0u64;
         let mut local_written = 0u64;
         let mut local_dups = 0u64;
@@ -849,54 +937,16 @@ pub(crate) fn run_join_job<F: Fn() + Send + Sync>(
             };
             local_bytes += n as u64;
 
-            let mut slice = &raw_line[..];
-            if first_line {
-                first_line = false;
-                if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    slice = &slice[3..];
-                }
-            }
-            while let Some(&last) = slice.last() {
-                if last == b'\n' || last == b'\r' {
-                    slice = &slice[..slice.len() - 1];
-                } else {
-                    break;
-                }
-            }
-            slice = crate::formats::strip_country_prefix_bytes(slice);
-            if slice.is_empty()
-                || crate::formats::is_raw_ad_or_garbage(slice)
-                || (config.exclude_http && crate::formats::is_http_line_bytes(slice))
-                || (config.exclude_android && crate::formats::is_android_line_bytes(slice))
-                || (!config.excluded_line_patterns.is_empty()
-                    && crate::formats::matches_custom_line_patterns(
-                        slice,
-                        &config.excluded_line_patterns,
-                    ))
-            {
-                continue;
-            }
-            let mut norm_buf: Vec<u8> = Vec::new();
-            let Some(mut slice) = crate::formats::apply_global_line_opts(
-                slice,
+            let Some(slice) = sanitize_and_filter_stream_line(
+                &raw_line,
+                &config.filter_rules,
                 config.remove_space_logins,
                 config.normalize_phones,
+                &mut clean_buf,
                 &mut norm_buf,
             ) else {
                 continue;
             };
-            let stripped_owned;
-            if config.strip_spaces && (slice.contains(&b' ') || slice.contains(&b'\t')) {
-                stripped_owned = slice
-                    .iter()
-                    .copied()
-                    .filter(|&b| b != b' ' && b != b'\t')
-                    .collect::<Vec<u8>>();
-                slice = &stripped_owned;
-            }
-            if slice.is_empty() {
-                continue;
-            }
             local_lines += 1;
 
             let keep = if let Some(ref mut set) = seen {
@@ -1049,19 +1099,25 @@ pub(crate) fn run_dedup_job<F: Fn() + Send + Sync>(
     let mut seen = ShardedHashSet::new();
     let mut used_names: HashSet<String> = HashSet::new();
     let mut written_files: Vec<PathBuf> = Vec::new();
-    let mut raw_line: Vec<u8> = Vec::with_capacity(1024);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6);
     let mut last_notify = Instant::now();
+
+    struct ParsedDedupBatch {
+        data: Vec<u8>,
+        entries: Vec<(u32, u32, u64)>,
+        raw_bytes: u64,
+    }
 
     'files: for path in &config.input_paths {
         if !progress.wait_if_paused() {
             break;
         }
-        let f = match File::open(path) {
-            Ok(f) => f,
-            Err(_) => {
-                progress.files_done.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
+        let Ok(file_handle) = File::open(path) else {
+            progress.files_done.fetch_add(1, Ordering::Relaxed);
+            continue;
         };
 
         let (write_target, final_target) = if config.overwrite_in_place {
@@ -1091,136 +1147,226 @@ pub(crate) fn run_dedup_job<F: Fn() + Send + Sync>(
             (p.clone(), p)
         };
 
-        let mut reader = BufReader::with_capacity(2 * 1024 * 1024, f);
         let mut writer: Option<BufWriter<File>> = if config.overwrite_in_place {
             let of = File::create(&write_target)
                 .map_err(|e| format!("Не удалось создать временный файл: {e}"))?;
-            Some(BufWriter::with_capacity(2 * 1024 * 1024, of))
+            Some(BufWriter::with_capacity(4 * 1024 * 1024, of))
         } else {
             None
         };
-        let mut out_buf: Vec<u8> = Vec::with_capacity(1024 * 1024);
-        let mut first_line = true;
+        let mut out_buf: Vec<u8> = Vec::with_capacity(2 * 1024 * 1024);
         let mut local_lines = 0u64;
         let mut local_written = 0u64;
         let mut local_dups = 0u64;
         let mut local_bytes = 0u64;
-
         let mut aborted_mid_file = false;
-        loop {
-            if (local_lines & 4095) == 0 && !progress.wait_if_paused() {
-                aborted_mid_file = true;
-                break;
-            }
-            raw_line.clear();
-            let n = match reader.read_until(b'\n', &mut raw_line) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    drop(writer);
-                    if config.overwrite_in_place {
-                        let _ = fs::remove_file(&write_target);
-                    }
-                    return Err(format!("Ошибка чтения: {e}"));
-                }
-            };
-            local_bytes += n as u64;
+        let mut io_err: Option<String> = None;
 
-            let mut slice = &raw_line[..];
-            if first_line {
-                first_line = false;
-                if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    slice = &slice[3..];
-                }
-            }
-            while let Some(&last) = slice.last() {
-                if last == b'\n' || last == b'\r' {
-                    slice = &slice[..slice.len() - 1];
-                } else {
-                    break;
-                }
-            }
-            slice = crate::formats::strip_country_prefix_bytes(slice);
-            if slice.is_empty()
-                || crate::formats::is_raw_ad_or_garbage(slice)
-                || (config.exclude_http && crate::formats::is_http_line_bytes(slice))
-                || (config.exclude_android && crate::formats::is_android_line_bytes(slice))
-                || (!config.excluded_line_patterns.is_empty()
-                    && crate::formats::matches_custom_line_patterns(
-                        slice,
-                        &config.excluded_line_patterns,
-                    ))
-            {
-                continue;
-            }
-            let mut norm_buf: Vec<u8> = Vec::new();
-            let Some(mut slice) = crate::formats::apply_global_line_opts(
-                slice,
-                config.remove_space_logins,
-                config.normalize_phones,
-                &mut norm_buf,
-            ) else {
-                continue;
-            };
-            let stripped_owned;
-            if config.strip_spaces && (slice.contains(&b' ') || slice.contains(&b'\t')) {
-                stripped_owned = slice
-                    .iter()
-                    .copied()
-                    .filter(|&b| b != b' ' && b != b'\t')
-                    .collect::<Vec<u8>>();
-                slice = &stripped_owned;
-            }
-            if slice.is_empty() {
-                continue;
-            }
-            local_lines += 1;
+        {
+            let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(workers * 2);
+            let chunk_rx = Arc::new(Mutex::new(chunk_rx));
+            let (parsed_tx, parsed_rx) = mpsc::sync_channel::<ParsedDedupBatch>(workers * 2);
+            let read_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-            let h = fast_hash64(slice);
-            if seen.insert(h) {
-                out_buf.extend_from_slice(slice);
-                out_buf.push(b'\n');
-                local_written += 1;
-                if out_buf.len() >= 1024 * 1024 {
-                    if writer.is_none() {
-                        let of = File::create(&write_target)
-                            .map_err(|e| format!("Не удалось создать файл: {e}"))?;
-                        writer = Some(BufWriter::with_capacity(2 * 1024 * 1024, of));
-                        written_files.push(final_target.clone());
-                        if let Ok(mut g) = progress.result_file.lock() {
-                            if g.is_none() {
-                                *g = Some(final_target.clone());
+            std::thread::scope(|s| {
+                // Reader thread (owns file_handle and closes it on scope exit)
+                let read_err_r = Arc::clone(&read_err);
+                let prog_r = Arc::clone(progress);
+                s.spawn(move || {
+                    lower_current_thread_priority();
+                    let mut f = file_handle;
+                    let mut read_buf = vec![0u8; 2 * 1024 * 1024];
+                    let mut leftover: Vec<u8> = Vec::with_capacity(8192);
+                    loop {
+                        if !prog_r.wait_if_paused() {
+                            break;
+                        }
+                        let n = match f.read(&mut read_buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) => {
+                                if let Ok(mut g) = read_err_r.lock() {
+                                    *g = Some(format!("Ошибка чтения: {e}"));
+                                }
+                                break;
                             }
+                        };
+                        let chunk = &read_buf[..n];
+                        let mut batch = Vec::with_capacity(leftover.len() + n);
+                        batch.extend_from_slice(&leftover);
+                        leftover.clear();
+                        if let Some(last_nl) = chunk.iter().rposition(|&b| b == b'\n') {
+                            batch.extend_from_slice(&chunk[..=last_nl]);
+                            if last_nl + 1 < n {
+                                leftover.extend_from_slice(&chunk[last_nl + 1..]);
+                            }
+                        } else {
+                            leftover.extend_from_slice(&batch);
+                            leftover.extend_from_slice(chunk);
+                            continue;
+                        }
+                        if !batch.is_empty() && chunk_tx.send(batch).is_err() {
+                            break;
                         }
                     }
-                    if let Some(ref mut w) = writer {
-                        w.write_all(&out_buf)
-                            .map_err(|e| format!("Ошибка записи: {e}"))?;
+                    if !leftover.is_empty() && !prog_r.cancelled.load(Ordering::Relaxed) {
+                        let _ = chunk_tx.send(leftover);
                     }
-                    out_buf.clear();
-                }
-            } else {
-                local_dups += 1;
-            }
+                    drop(chunk_tx);
+                });
 
-            if last_notify.elapsed().as_millis() >= 60 {
-                last_notify = Instant::now();
-                progress.processed_bytes.fetch_add(local_bytes, Ordering::Relaxed);
-                progress.total_lines.fetch_add(local_lines, Ordering::Relaxed);
-                progress.written_lines.fetch_add(local_written, Ordering::Relaxed);
-                progress.duplicates.fetch_add(local_dups, Ordering::Relaxed);
-                local_bytes = 0;
-                local_lines = 0;
-                local_written = 0;
-                local_dups = 0;
-                on_update();
+                // Worker threads: filter + hash in parallel
+                for _ in 0..workers {
+                    let rx = Arc::clone(&chunk_rx);
+                    let tx = parsed_tx.clone();
+                    let rules = config.filter_rules.clone();
+                    let rm_sp = config.remove_space_logins;
+                    let norm_ph = config.normalize_phones;
+                    let prog_w = Arc::clone(progress);
+                    s.spawn(move || {
+                        lower_current_thread_priority();
+                        let mut clean_buf = Vec::with_capacity(1024);
+                        let mut norm_buf = Vec::with_capacity(1024);
+                        loop {
+                            if !prog_w.wait_if_paused() {
+                                break;
+                            }
+                            let batch = {
+                                let Ok(g) = rx.lock() else { break };
+                                match g.recv() {
+                                    Ok(b) => b,
+                                    Err(_) => break,
+                                }
+                            };
+                            let raw_bytes = batch.len() as u64;
+                            let mut data = Vec::with_capacity(batch.len());
+                            let mut entries = Vec::with_capacity(batch.len() / 48 + 64);
+                            for raw in batch.split(|&b| b == b'\n') {
+                                if raw.is_empty() {
+                                    continue;
+                                }
+                                if let Some(slice) = sanitize_and_filter_stream_line(
+                                    raw,
+                                    &rules,
+                                    rm_sp,
+                                    norm_ph,
+                                    &mut clean_buf,
+                                    &mut norm_buf,
+                                ) {
+                                    let off = data.len() as u32;
+                                    data.extend_from_slice(slice);
+                                    data.push(b'\n');
+                                    entries.push((
+                                        off,
+                                        (slice.len() + 1) as u32,
+                                        fast_hash64(slice),
+                                    ));
+                                }
+                            }
+                            if tx
+                                .send(ParsedDedupBatch {
+                                    data,
+                                    entries,
+                                    raw_bytes,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(parsed_tx);
+
+                // Aggregator: dedup + buffered write
+                for pb in parsed_rx {
+                    if !progress.wait_if_paused() {
+                        aborted_mid_file = true;
+                        break;
+                    }
+                    local_bytes += pb.raw_bytes;
+                    local_lines += pb.entries.len() as u64;
+                    for (off, len, h) in pb.entries {
+                        if seen.insert(h) {
+                            let s = off as usize;
+                            let e = s + len as usize;
+                            out_buf.extend_from_slice(&pb.data[s..e]);
+                            local_written += 1;
+                            if out_buf.len() >= 2 * 1024 * 1024 {
+                                if writer.is_none() {
+                                    match File::create(&write_target) {
+                                        Ok(of) => {
+                                            writer =
+                                                Some(BufWriter::with_capacity(4 * 1024 * 1024, of));
+                                            written_files.push(final_target.clone());
+                                            if let Ok(mut g) = progress.result_file.lock() {
+                                                if g.is_none() {
+                                                    *g = Some(final_target.clone());
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            io_err = Some(format!("Не удалось создать файл: {e}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut w) = writer {
+                                    if let Err(e) = w.write_all(&out_buf) {
+                                        io_err = Some(format!("Ошибка записи: {e}"));
+                                        break;
+                                    }
+                                }
+                                out_buf.clear();
+                            }
+                        } else {
+                            local_dups += 1;
+                        }
+                    }
+                    if io_err.is_some() {
+                        break;
+                    }
+                    if last_notify.elapsed().as_millis() >= 60 {
+                        last_notify = Instant::now();
+                        progress
+                            .processed_bytes
+                            .fetch_add(local_bytes, Ordering::Relaxed);
+                        progress
+                            .total_lines
+                            .fetch_add(local_lines, Ordering::Relaxed);
+                        progress
+                            .written_lines
+                            .fetch_add(local_written, Ordering::Relaxed);
+                        progress
+                            .duplicates
+                            .fetch_add(local_dups, Ordering::Relaxed);
+                        local_bytes = 0;
+                        local_lines = 0;
+                        local_written = 0;
+                        local_dups = 0;
+                        on_update();
+                    }
+                }
+            });
+
+            if io_err.is_none() {
+                if let Ok(mut g) = read_err.lock() {
+                    if let Some(e) = g.take() {
+                        io_err = Some(e);
+                    }
+                }
             }
         }
 
-        // Закрываем reader до переименования (на Windows открытый хэндл блокирует замену)
-        drop(reader);
+        if let Some(err) = io_err {
+            drop(writer);
+            if config.overwrite_in_place {
+                let _ = fs::remove_file(&write_target);
+            }
+            return Err(err);
+        }
 
-        if aborted_mid_file {
+        if aborted_mid_file || progress.cancelled.load(Ordering::Relaxed) {
             drop(writer);
             if config.overwrite_in_place {
                 let _ = fs::remove_file(&write_target);
@@ -1282,12 +1428,7 @@ pub(crate) fn run_dedup_job<F: Fn() + Send + Sync>(
     } else if config.sort_by_length && !progress.cancelled.load(Ordering::Relaxed) {
         progress.phase.store(1, Ordering::Relaxed);
         on_update();
-        for p in &written_files {
-            if progress.cancelled.load(Ordering::Relaxed) {
-                break;
-            }
-            let _ = sort_file_by_length_ctrl(p, &|| progress.wait_if_paused());
-        }
+        let _ = sort_files_by_length_parallel(&written_files, &|| progress.wait_if_paused());
     }
 
     Ok(())
@@ -1363,6 +1504,8 @@ pub(crate) fn run_chunk_job<F: Fn() + Send + Sync>(
     let mut cur_part_bytes: u64 = 0;
     let mut created_parts: Vec<PathBuf> = Vec::new();
     let mut raw_line: Vec<u8> = Vec::with_capacity(1024);
+    let mut clean_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut norm_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut last_notify = Instant::now();
 
     'files: for path in &config.input_paths {
@@ -1374,7 +1517,6 @@ pub(crate) fn run_chunk_job<F: Fn() + Send + Sync>(
             Err(_) => continue,
         };
         let mut reader = BufReader::with_capacity(2 * 1024 * 1024, f);
-        let mut first_line = true;
         let mut local_lines = 0u64;
         let mut local_written = 0u64;
         let mut local_dups = 0u64;
@@ -1392,54 +1534,16 @@ pub(crate) fn run_chunk_job<F: Fn() + Send + Sync>(
             };
             local_bytes += n as u64;
 
-            let mut slice = &raw_line[..];
-            if first_line {
-                first_line = false;
-                if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    slice = &slice[3..];
-                }
-            }
-            while let Some(&last) = slice.last() {
-                if last == b'\n' || last == b'\r' {
-                    slice = &slice[..slice.len() - 1];
-                } else {
-                    break;
-                }
-            }
-            slice = crate::formats::strip_country_prefix_bytes(slice);
-            if slice.is_empty()
-                || crate::formats::is_raw_ad_or_garbage(slice)
-                || (config.exclude_http && crate::formats::is_http_line_bytes(slice))
-                || (config.exclude_android && crate::formats::is_android_line_bytes(slice))
-                || (!config.excluded_line_patterns.is_empty()
-                    && crate::formats::matches_custom_line_patterns(
-                        slice,
-                        &config.excluded_line_patterns,
-                    ))
-            {
-                continue;
-            }
-            let mut norm_buf: Vec<u8> = Vec::new();
-            let Some(mut slice) = crate::formats::apply_global_line_opts(
-                slice,
+            let Some(slice) = sanitize_and_filter_stream_line(
+                &raw_line,
+                &config.filter_rules,
                 config.remove_space_logins,
                 config.normalize_phones,
+                &mut clean_buf,
                 &mut norm_buf,
             ) else {
                 continue;
             };
-            let stripped_owned;
-            if config.strip_spaces && (slice.contains(&b' ') || slice.contains(&b'\t')) {
-                stripped_owned = slice
-                    .iter()
-                    .copied()
-                    .filter(|&b| b != b' ' && b != b'\t')
-                    .collect::<Vec<u8>>();
-                slice = &stripped_owned;
-            }
-            if slice.is_empty() {
-                continue;
-            }
             local_lines += 1;
 
             let keep = if let Some(ref mut set) = seen {
@@ -1527,12 +1631,7 @@ pub(crate) fn run_chunk_job<F: Fn() + Send + Sync>(
         if config.sort_by_length && !progress.cancelled.load(Ordering::Relaxed) {
             progress.phase.store(1, Ordering::Relaxed);
             on_update();
-            for p in &created_parts {
-                if progress.cancelled.load(Ordering::Relaxed) {
-                    break;
-                }
-                let _ = sort_file_by_length_ctrl(p, &|| progress.wait_if_paused());
-            }
+            let _ = sort_files_by_length_parallel(&created_parts, &|| progress.wait_if_paused());
         }
         let mut cached = Vec::with_capacity(created_parts.len());
         for p in &created_parts {
@@ -1638,13 +1737,10 @@ mod tests {
             output_dir: Some(tmp.clone()),
             remove_duplicates: true,
             shuffle: false,
-            strip_spaces: false,
             sort_by_length: false,
             remove_space_logins: false,
             normalize_phones: false,
-            exclude_http: false,
-            exclude_android: false,
-            excluded_line_patterns: Vec::new(),
+            filter_rules: FilterRules::default(),
             overwrite_in_place: false,
         };
         run_join_job(&cfg, &progress, &|| {}).unwrap();
@@ -1680,13 +1776,10 @@ mod tests {
             output_dir: Some(tmp.clone()),
             remove_duplicates: true,
             shuffle: false,
-            strip_spaces: false,
             sort_by_length: false,
             remove_space_logins: false,
             normalize_phones: false,
-            exclude_http: false,
-            exclude_android: false,
-            excluded_line_patterns: Vec::new(),
+            filter_rules: FilterRules::default(),
             overwrite_in_place: false,
         };
         run_dedup_job(&cfg, &progress, &|| {}).unwrap();
@@ -1721,13 +1814,10 @@ mod tests {
             mode: ChunkMode::ByLines,
             limit: 2,
             remove_duplicates: true,
-            strip_spaces: false,
             sort_by_length: false,
             remove_space_logins: false,
             normalize_phones: false,
-            exclude_http: false,
-            exclude_android: false,
-            excluded_line_patterns: Vec::new(),
+            filter_rules: FilterRules::default(),
         };
         run_chunk_job(&cfg, &progress, &|| {}).unwrap();
 
@@ -1760,13 +1850,10 @@ mod tests {
             output_dir: None,
             remove_duplicates: true,
             shuffle: false,
-            strip_spaces: false,
             sort_by_length: false,
             remove_space_logins: false,
             normalize_phones: false,
-            exclude_http: false,
-            exclude_android: false,
-            excluded_line_patterns: Vec::new(),
+            filter_rules: FilterRules::default(),
             overwrite_in_place: true,
         };
         run_dedup_job(&cfg, &progress, &|| {}).unwrap();

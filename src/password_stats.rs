@@ -633,15 +633,29 @@ pub(crate) fn run_password_job<F: Fn() + Send + Sync>(
             .store(popular_now, Ordering::Relaxed);
         progress.top_hit_count.store(max_hit, Ordering::Relaxed);
 
-        if last_top_refresh.elapsed().as_millis() >= 600 {
+        if last_top_refresh.elapsed().as_millis() >= 1500 {
             last_top_refresh = Instant::now();
-            let mut top: Vec<(String, u64)> = global_counts
-                .iter()
-                .filter(|(_, &c)| c >= min_count)
-                .map(|(k, &c)| (k.clone(), c))
+            use std::cmp::Reverse;
+            use std::collections::BinaryHeap;
+            let mut heap: BinaryHeap<Reverse<(u64, &str)>> = BinaryHeap::with_capacity(51);
+            for (k, &c) in &global_counts {
+                if c < min_count {
+                    continue;
+                }
+                if heap.len() < 50 {
+                    heap.push(Reverse((c, k.as_str())));
+                } else if let Some(&Reverse((min_v, _))) = heap.peek() {
+                    if c > min_v {
+                        heap.pop();
+                        heap.push(Reverse((c, k.as_str())));
+                    }
+                }
+            }
+            let mut top: Vec<(String, u64)> = heap
+                .into_iter()
+                .map(|Reverse((c, k))| (k.to_string(), c))
                 .collect();
             top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            top.truncate(50);
             if let Ok(mut g) = progress.top_preview.lock() {
                 *g = top;
             }

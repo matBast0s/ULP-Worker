@@ -9,7 +9,6 @@ use crate::formats::{
 use crate::splitter::{exe_dir, local_timestamp_str};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -834,48 +833,7 @@ fn extract_host_slice(url: &str) -> &str {
     rest[..end].trim_end_matches('.')
 }
 
-#[derive(Default)]
-struct IdentityHasher(u64);
-impl Hasher for IdentityHasher {
-    #[inline]
-    fn write(&mut self, _bytes: &[u8]) {}
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i;
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-#[derive(Default, Clone, Copy)]
-struct IdentityBuildHasher;
-impl BuildHasher for IdentityBuildHasher {
-    type Hasher = IdentityHasher;
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        IdentityHasher(0)
-    }
-}
-
-const SHARD_COUNT: usize = 256;
-struct ShardedHashSet {
-    shards: Vec<HashSet<u64, IdentityBuildHasher>>,
-}
-impl ShardedHashSet {
-    fn new() -> Self {
-        let mut shards = Vec::with_capacity(SHARD_COUNT);
-        for _ in 0..SHARD_COUNT {
-            shards.push(HashSet::with_hasher(IdentityBuildHasher));
-        }
-        Self { shards }
-    }
-    #[inline]
-    fn insert(&mut self, hash: u64) -> bool {
-        let idx = (hash >> 56) as usize;
-        self.shards[idx].insert(hash)
-    }
-}
+type ShardedHashSet = crate::formats::AdaptiveHashSet;
 
 #[inline]
 fn fast_hash64(bytes: &[u8]) -> u64 {
@@ -1199,6 +1157,14 @@ fn process_search_chunk(
         }
 
         let norm_phone = normalize_phones && is_num;
+        if norm_phone && (filter_rules.min_login_len > 0 || filter_rules.max_login_len > 0) {
+            let digits_len = rec.login.bytes().filter(|b| b.is_ascii_digit()).count();
+            if (filter_rules.min_login_len > 0 && digits_len < filter_rules.min_login_len)
+                || (filter_rules.max_login_len > 0 && digits_len > filter_rules.max_login_len)
+            {
+                continue;
+            }
+        }
         let full_off = data.len();
         rec.write_colon_line_opts(&mut data, norm_phone);
         let full_end = data.len();

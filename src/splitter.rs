@@ -1,7 +1,6 @@
 use crate::formats::{parse_line_outcome, CustomFormat, FilterRules, ParseOutcome, RecordKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -298,53 +297,7 @@ fn fast_hash64(bytes: &[u8]) -> u64 {
 }
 
 /// Identity-хэшер для уже захэшированных `u64` (убирает накладные расходы SipHash).
-#[derive(Default)]
-struct IdentityHasher(u64);
-
-impl Hasher for IdentityHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, _bytes: &[u8]) {}
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i;
-    }
-}
-
-#[derive(Clone, Default)]
-struct BuildIdentityHasher;
-
-impl BuildHasher for BuildIdentityHasher {
-    type Hasher = IdentityHasher;
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        IdentityHasher(0)
-    }
-}
-
-/// 256-шардовая хэш-таблица: каждый rehash перестраивает в 256 раз меньше элементов (1–2 мс вместо 1+ сек).
-struct ShardedHashSet {
-    shards: Vec<HashSet<u64, BuildIdentityHasher>>,
-}
-
-impl ShardedHashSet {
-    fn new() -> Self {
-        let mut shards = Vec::with_capacity(256);
-        for _ in 0..256 {
-            shards.push(HashSet::with_capacity_and_hasher(256, BuildIdentityHasher));
-        }
-        Self { shards }
-    }
-
-    #[inline]
-    fn insert(&mut self, hash: u64) -> bool {
-        let shard_idx = (hash >> 56) as usize;
-        self.shards[shard_idx].insert(hash)
-    }
-}
+type ShardedHashSet = crate::formats::AdaptiveHashSet;
 
 pub(crate) fn collect_input_files(paths: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
@@ -665,6 +618,18 @@ fn process_raw_chunk(
                 }
                 let kind = rec.kind();
                 let is_num = matches!(kind, RecordKind::UrlNumPass | RecordKind::NumPass);
+                if normalize_phones
+                    && is_num
+                    && (filter_rules.min_login_len > 0 || filter_rules.max_login_len > 0)
+                {
+                    let digits_len = rec.login.bytes().filter(|b| b.is_ascii_digit()).count();
+                    if (filter_rules.min_login_len > 0 && digits_len < filter_rules.min_login_len)
+                        || (filter_rules.max_login_len > 0 && digits_len > filter_rules.max_login_len)
+                    {
+                        junk += 1;
+                        continue;
+                    }
+                }
                 if remove_space_logins
                     && !(normalize_phones && is_num)
                     && (rec.login.contains(' ') || rec.login.contains('\t'))
@@ -1198,7 +1163,7 @@ pub(crate) fn run_split_job(
 
     // Если включена сортировка по длине — сортируем уже сохранённые файлы на месте после завершения
     if config.sort_by_length && write_err.is_none() && !progress.cancelled.load(Ordering::Relaxed) {
-        let targets: Vec<(RecordKind, PathBuf)> = [
+        let targets: Vec<PathBuf> = [
             RecordKind::UrlLogPass,
             RecordKind::UrlMailPass,
             RecordKind::UrlNumPass,
@@ -1211,25 +1176,19 @@ pub(crate) fn run_split_job(
         .into_iter()
         .filter_map(|k| {
             let p = out_dir.join(k.file_name());
-            if p.exists() { Some((k, p)) } else { None }
+            if p.exists() { Some(p) } else { None }
         })
         .collect();
-        let total_t = targets.len();
-        for (idx, (kind, target)) in targets.into_iter().enumerate() {
-            if !progress.wait_if_paused() {
-                break;
-            }
+        if !targets.is_empty() && progress.wait_if_paused() {
             progress.set_phase(&format!(
-                "Сортировка по длине ({}/{total_t}): {}…",
-                idx + 1,
-                kind.file_name()
+                "Сортировка по длине ({} файлов)…",
+                targets.len()
             ));
             on_update();
             if let Err(e) =
-                crate::joiner::sort_file_by_length_ctrl(&target, &|| progress.wait_if_paused())
+                crate::joiner::sort_files_by_length_parallel(&targets, &|| progress.wait_if_paused())
             {
                 write_err = Some(e);
-                break;
             }
         }
         progress.set_phase("");

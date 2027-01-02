@@ -411,17 +411,10 @@ impl App {
             dedup_private: self.ap_dedup_private,
             save_public: self.ap_save_public,
             append_to_base: self.ap_append_to_base,
-            strip_spaces: self.filter_rules.strip_spaces,
             sort_by_length: self.theme_overrides.sort_by_length,
             remove_space_logins: self.theme_overrides.remove_space_logins,
             normalize_phones: self.theme_overrides.normalize_phones,
-            exclude_http: self.filter_rules.exclude_http,
-            exclude_android: self.filter_rules.exclude_android,
-            excluded_line_patterns: if self.filter_rules.exclude_custom_lines {
-                self.filter_rules.excluded_line_patterns.clone()
-            } else {
-                Vec::new()
-            },
+            filter_rules: self.filter_rules.clone(),
         };
         let p_clone = Arc::clone(&progress);
         let ctx_clone = ctx.clone();
@@ -477,17 +470,10 @@ impl App {
             mode: self.chunk_mode,
             limit: self.chunk_limit.max(1),
             remove_duplicates: true,
-            strip_spaces: self.filter_rules.strip_spaces,
             sort_by_length: self.theme_overrides.sort_by_length,
             remove_space_logins: self.theme_overrides.remove_space_logins,
             normalize_phones: self.theme_overrides.normalize_phones,
-            exclude_http: self.filter_rules.exclude_http,
-            exclude_android: self.filter_rules.exclude_android,
-            excluded_line_patterns: if self.filter_rules.exclude_custom_lines {
-                self.filter_rules.excluded_line_patterns.clone()
-            } else {
-                Vec::new()
-            },
+            filter_rules: self.filter_rules.clone(),
         };
         let p_clone = Arc::clone(&progress);
         let ctx_clone = ctx.clone();
@@ -513,17 +499,10 @@ impl App {
             output_dir: Some(self.theme_overrides.resolved_output_base()),
             remove_duplicates: self.remove_duplicates,
             shuffle: self.join_shuffle,
-            strip_spaces: self.filter_rules.strip_spaces,
             sort_by_length: self.theme_overrides.sort_by_length,
             remove_space_logins: self.theme_overrides.remove_space_logins,
             normalize_phones: self.theme_overrides.normalize_phones,
-            exclude_http: self.filter_rules.exclude_http,
-            exclude_android: self.filter_rules.exclude_android,
-            excluded_line_patterns: if self.filter_rules.exclude_custom_lines {
-                self.filter_rules.excluded_line_patterns.clone()
-            } else {
-                Vec::new()
-            },
+            filter_rules: self.filter_rules.clone(),
             overwrite_in_place: false,
         };
         let p_clone = Arc::clone(&progress);
@@ -550,17 +529,10 @@ impl App {
             output_dir: Some(self.theme_overrides.resolved_output_base()),
             remove_duplicates: true,
             shuffle: false,
-            strip_spaces: self.filter_rules.strip_spaces,
             sort_by_length: self.theme_overrides.sort_by_length,
             remove_space_logins: self.theme_overrides.remove_space_logins,
             normalize_phones: self.theme_overrides.normalize_phones,
-            exclude_http: self.filter_rules.exclude_http,
-            exclude_android: self.filter_rules.exclude_android,
-            excluded_line_patterns: if self.filter_rules.exclude_custom_lines {
-                self.filter_rules.excluded_line_patterns.clone()
-            } else {
-                Vec::new()
-            },
+            filter_rules: self.filter_rules.clone(),
             overwrite_in_place: self.dedup_overwrite,
         };
         let p_clone = Arc::clone(&progress);
